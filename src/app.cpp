@@ -342,9 +342,14 @@ bool App::InitializeComponents() {
         }
 
         if (key_down && !is_pure_modifier(info->vkCode)) {
-            if (tracking_ && tracking_->Mode() != TrackingMode::Manual) {
+            bool force_caret = ShouldForceCaretOnKey(info->vkCode);
+            if (tracking_) {
                 tracking_->RequestCaretRefresh();
-                CenterOnCaretNow();
+                if (tracking_->Mode() != TrackingMode::Manual || force_caret) {
+                    CenterOnCaretNow(force_caret);
+                }
+            } else if (force_caret) {
+                CenterOnCaretNow(true);
             }
         }
 
@@ -1226,6 +1231,22 @@ void App::EnforceMagnifierMonitorExclusivity() {
 
     EnsureMagnifierTopmost();
 
+    RECT desired = magnifier_monitor.bounds;
+    RECT current_rect{};
+    if (GetWindowRect(magnifier_->hwnd(), &current_rect)) {
+        if (current_rect.left != desired.left || current_rect.top != desired.top ||
+            current_rect.right != desired.right || current_rect.bottom != desired.bottom) {
+            SetWindowPos(
+                magnifier_->hwnd(),
+                HWND_TOPMOST,
+                desired.left,
+                desired.top,
+                desired.right - desired.left,
+                desired.bottom - desired.top,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSENDCHANGING);
+        }
+    }
+
     struct ExclusivityContext {
         HMONITOR magnifier_monitor;
         RECT source_bounds;
@@ -1421,33 +1442,40 @@ void App::OnMouseLeftClick(const POINT& pt) {
     }
 
     if (source_index_ >= 0 && IsMessengerProcess()) {
-        const auto& monitor = SourceMonitor();
-        LONG monitor_width = monitor.bounds.right - monitor.bounds.left;
-        LONG monitor_height = monitor.bounds.bottom - monitor.bounds.top;
-        if (monitor_width > 0 && monitor_height > 0) {
-            LONG strip_height = static_cast<LONG>(std::lround(static_cast<double>(monitor_height) * 0.1));
-            strip_height = std::max<LONG>(strip_height, 1);
-            LONG strip_top = monitor.bounds.bottom - strip_height;
-            strip_top = std::max(strip_top, monitor.bounds.top);
-            if (pt.y >= strip_top && pt.y < monitor.bounds.bottom &&
-                pt.x >= monitor.bounds.left && pt.x < monitor.bounds.right) {
-                LONG restricted_left = monitor.bounds.left + static_cast<LONG>(std::lround(static_cast<double>(monitor_width) * 0.25));
-                restricted_left = std::clamp(restricted_left, monitor.bounds.left, monitor.bounds.right - 1);
-                RECT zone{};
-                zone.left = restricted_left;
-                zone.top = strip_top;
-                zone.right = monitor.bounds.right;
-                zone.bottom = monitor.bounds.bottom;
-                if (zone.right > zone.left && zone.bottom > zone.top) {
-                    POINT zone_top_left{ zone.left, zone.top };
-                    POINT zone_bottom_right{ zone.right - 1, zone.bottom - 1 };
-                    auto top_left = ScreenToSource(zone_top_left);
-                    auto bottom_right = ScreenToSource(zone_bottom_right);
-                    if (top_left && bottom_right) {
-                        messenger_zone_source_ = { top_left->x, top_left->y, bottom_right->x, bottom_right->y };
-                        messenger_zone_active_ = true;
-                        messenger_anchor_ = pt;
-                    }
+        RECT base_rect = SourceMonitor().bounds;
+        if (auto window_rect = GetForegroundWindowRectIfMatches({ L"whatsapp", L"telegram" })) {
+            base_rect = *window_rect;
+        }
+
+        LONG window_width = base_rect.right - base_rect.left;
+        LONG window_height = base_rect.bottom - base_rect.top;
+        if (window_width > 0 && window_height > 0) {
+            RECT zone = base_rect;
+            LONG horizontal_trim = IsWhatsAppProcess()
+                ? static_cast<LONG>(std::lround(static_cast<double>(window_width) * 0.28))
+                : static_cast<LONG>(std::lround(static_cast<double>(window_width) * 0.18));
+            zone.left = std::min(zone.left + horizontal_trim, zone.right - 1);
+
+            LONG zone_height = std::max<LONG>(static_cast<LONG>(std::lround(static_cast<double>(window_height) * 0.45)), 1);
+            zone.top = std::max(zone.bottom - zone_height, zone.top);
+
+            const auto& monitor = SourceMonitor();
+            zone.left = std::max(zone.left, monitor.bounds.left);
+            zone.top = std::max(zone.top, monitor.bounds.top);
+            zone.right = std::min(zone.right, monitor.bounds.right);
+            zone.bottom = std::min(zone.bottom, monitor.bounds.bottom);
+
+            if (zone.right > zone.left && zone.bottom > zone.top &&
+                pt.x >= zone.left && pt.x < zone.right &&
+                pt.y >= zone.top && pt.y < zone.bottom) {
+                POINT zone_top_left{ zone.left, zone.top };
+                POINT zone_bottom_right{ zone.right - 1, zone.bottom - 1 };
+                auto top_left = ScreenToSource(zone_top_left);
+                auto bottom_right = ScreenToSource(zone_bottom_right);
+                if (top_left && bottom_right) {
+                    messenger_zone_source_ = { top_left->x, top_left->y, bottom_right->x, bottom_right->y };
+                    messenger_zone_active_ = true;
+                    messenger_anchor_ = pt;
                 }
             }
         }
@@ -1568,6 +1596,79 @@ bool App::IsMessengerProcess() const {
     return WindowMatchesPatterns(foreground, { L"whatsapp", L"telegram" });
 }
 
+bool App::IsWhatsAppProcess() const {
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) {
+        return false;
+    }
+    return WindowMatchesPatterns(foreground, { L"whatsapp" });
+}
+
+bool App::IsTelegramProcess() const {
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) {
+        return false;
+    }
+    return WindowMatchesPatterns(foreground, { L"telegram" });
+}
+
+bool App::ShouldForceCaretOnKey(DWORD vk) const {
+    if (!magnifier_active_) {
+        return false;
+    }
+
+    auto is_text_input_key = [](DWORD code) -> bool {
+        if ((code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9')) {
+            return true;
+        }
+        if (code >= VK_NUMPAD0 && code <= VK_NUMPAD9) {
+            return true;
+        }
+        switch (code) {
+        case VK_SPACE:
+        case VK_BACK:
+        case VK_DELETE:
+        case VK_RETURN:
+        case VK_TAB:
+        case VK_OEM_1:
+        case VK_OEM_PLUS:
+        case VK_OEM_COMMA:
+        case VK_OEM_MINUS:
+        case VK_OEM_PERIOD:
+        case VK_OEM_2:
+        case VK_OEM_3:
+        case VK_OEM_4:
+        case VK_OEM_5:
+        case VK_OEM_6:
+        case VK_OEM_7:
+        case VK_OEM_8:
+        case VK_OEM_102:
+        case VK_DECIMAL:
+        case VK_ADD:
+        case VK_SUBTRACT:
+        case VK_MULTIPLY:
+        case VK_DIVIDE:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    auto is_arrow_key = [](DWORD code) -> bool {
+        return code == VK_LEFT || code == VK_RIGHT || code == VK_UP || code == VK_DOWN;
+    };
+
+    if ((IsWhatsAppProcess() || IsTelegramProcess()) && is_text_input_key(vk)) {
+        return true;
+    }
+
+    if (IsPuttyProcess() && is_arrow_key(vk)) {
+        return true;
+    }
+
+    return false;
+}
+
 void App::ApplyClickMovementLimit(float& x, float& y, ULONGLONG now) {
     if (!click_lock_active_ || !has_last_click_) {
         return;
@@ -1632,8 +1733,12 @@ void App::SnapCenterTo(float x, float y, ULONGLONG now, bool ignore_click_limit)
     has_center_ = true;
 }
 
-void App::CenterOnCaretNow() {
-    if (!magnifier_active_ || tracking_mode_ == TrackingMode::Manual || source_index_ < 0) {
+void App::CenterOnCaretNow(bool ignore_tracking_mode) {
+    if (!magnifier_active_ || source_index_ < 0) {
+        return;
+    }
+
+    if (!ignore_tracking_mode && tracking_mode_ == TrackingMode::Manual) {
         return;
     }
 

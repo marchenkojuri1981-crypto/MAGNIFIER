@@ -77,7 +77,7 @@ private:
     bool IsMessengerProcess() const;
     void RestorePreviousCenter();
     void ClearCenterHistory();
-    void CenterOnCaretNow();
+    void CenterOnCaretNow(bool ignore_tracking_mode = false);
     void SnapCenterTo(float x, float y, ULONGLONG now, bool ignore_click_limit = false);
     void EnforceMagnifierMonitorExclusivity();
     void EnsureMagnifierTopmost();
@@ -85,6 +85,9 @@ private:
     bool WindowMatchesPatterns(HWND hwnd, const std::initializer_list<const wchar_t*>& patterns) const;
     std::optional<RECT> GetForegroundWindowRectIfMatches(const std::initializer_list<const wchar_t*>& patterns) const;
     bool IsPuttyProcess() const;
+    bool IsWhatsAppProcess() const;
+    bool IsTelegramProcess() const;
+    bool ShouldForceCaretOnKey(DWORD vk) const;
     void HandleDisplayConfigurationChange(const wchar_t* reason, bool force_restart);
     void OnSystemSuspend();
     void OnSystemResume();

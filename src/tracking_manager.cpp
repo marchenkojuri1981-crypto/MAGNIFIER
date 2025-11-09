@@ -73,20 +73,41 @@ void TrackingManager::Stop() {
 }
 
 bool TrackingManager::TryUpdateCaretFromThread(DWORD event_thread) {
+    if (event_thread == 0) {
+        return false;
+    }
+
     GUITHREADINFO gi{};
     gi.cbSize = sizeof(gi);
-    if (!GetGUIThreadInfo(event_thread, &gi) || !gi.hwndCaret) {
+    if (!GetGUIThreadInfo(event_thread, &gi)) {
+        return false;
+    }
+
+    HWND target_window = gi.hwndCaret ? gi.hwndCaret : gi.hwndFocus;
+    if (!target_window) {
         return false;
     }
 
     POINT caret{};
     caret.x = gi.rcCaret.left;
     caret.y = gi.rcCaret.top;
-    ClientToScreen(gi.hwndCaret, &caret);
+    ClientToScreen(target_window, &caret);
     if (caret_callback_) {
         caret_callback_(caret);
     }
     return true;
+}
+
+bool TrackingManager::TryUpdateCaretFromFocusedThread() {
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) {
+        return false;
+    }
+    DWORD thread_id = GetWindowThreadProcessId(foreground, nullptr);
+    if (thread_id == 0) {
+        return false;
+    }
+    return TryUpdateCaretFromThread(thread_id);
 }
 
 bool TrackingManager::TryUpdateCaretFromAccessible(HWND hwnd, LONG id_object, LONG id_child) {
@@ -156,9 +177,9 @@ bool TrackingManager::TryUpdateCaretFromAccessible(HWND hwnd, LONG id_object, LO
     return true;
 }
 
-void TrackingManager::UpdateCaretFromUIA() {
+bool TrackingManager::UpdateCaretFromUIA() {
     if (!automation_ || !caret_callback_) {
-        return;
+        return false;
     }
 
     struct CoGuard {
@@ -172,7 +193,7 @@ void TrackingManager::UpdateCaretFromUIA() {
 
     HRESULT init_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (init_hr == RPC_E_CHANGED_MODE) {
-        return;
+        return false;
     }
     if (SUCCEEDED(init_hr)) {
         guard.active = true;
@@ -180,8 +201,14 @@ void TrackingManager::UpdateCaretFromUIA() {
 
     Microsoft::WRL::ComPtr<IUIAutomationElement> focused;
     if (FAILED(automation_->GetFocusedElement(&focused)) || !focused) {
-        return;
+        return false;
     }
+
+    bool emitted = false;
+    auto emit_point = [this, &emitted](const POINT& caret) {
+        caret_callback_(caret);
+        emitted = true;
+    };
 
     auto rect_from_range = [](IUIAutomationTextRange* range, POINT& caret) -> bool {
         if (!range) {
@@ -201,7 +228,7 @@ void TrackingManager::UpdateCaretFromUIA() {
         }
 
         const LONG count = rects->rgsabound[0].cElements;
-        bool emitted = false;
+        bool has_rect = false;
         if (count >= 4) {
             const LONG rect_count = count / 4;
             LONG index = rect_count - 1;
@@ -213,15 +240,15 @@ void TrackingManager::UpdateCaretFromUIA() {
             if (width <= 0.0) {
                 caret.x = static_cast<LONG>(std::lround(left));
             }
-            emitted = true;
+            has_rect = true;
         }
 
         SafeArrayUnaccessData(rects);
         SafeArrayDestroy(rects);
-        return emitted;
+        return has_rect;
     };
 
-    auto emit_from_range = [this, &rect_from_range](IUIAutomationTextRange* range) -> bool {
+    auto emit_from_range = [&](IUIAutomationTextRange* range) -> bool {
         if (!range) {
             return false;
         }
@@ -231,7 +258,7 @@ void TrackingManager::UpdateCaretFromUIA() {
             return false;
         }
 
-        caret_callback_(caret);
+        emit_point(caret);
         return true;
     };
 
@@ -331,7 +358,7 @@ void TrackingManager::UpdateCaretFromUIA() {
     }
 
     if (!text_element) {
-        return;
+        return emitted;
     }
 
     Microsoft::WRL::ComPtr<IUIAutomationTextPattern2> text_pattern2;
@@ -340,7 +367,7 @@ void TrackingManager::UpdateCaretFromUIA() {
         Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
         if (SUCCEEDED(text_pattern2->GetCaretRange(&active, &range)) && range) {
             if (emit_from_range(range.Get())) {
-                return;
+                return true;
             }
         }
     }
@@ -355,12 +382,14 @@ void TrackingManager::UpdateCaretFromUIA() {
                 Microsoft::WRL::ComPtr<IUIAutomationTextRange> range;
                 if (SUCCEEDED(selections->GetElement(i, &range)) && range) {
                     if (emit_from_range(range.Get())) {
-                        return;
+                        return true;
                     }
                 }
             }
         }
     }
+
+    return emitted;
 }
 
 std::wstring TrackingManager::GetSelectedText() const {
@@ -422,6 +451,9 @@ std::wstring TrackingManager::GetSelectedText() const {
 }
 
 void TrackingManager::RequestCaretRefresh() {
+    if (TryUpdateCaretFromFocusedThread()) {
+        return;
+    }
     UpdateCaretFromUIA();
 }
 
@@ -431,10 +463,12 @@ void CALLBACK TrackingManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwn
     }
 
     if (event == EVENT_OBJECT_LOCATIONCHANGE && idObject == OBJID_CARET) {
-        if (!instance_->TryUpdateCaretFromThread(eventThread)) {
-            if (!instance_->TryUpdateCaretFromAccessible(hwnd, idObject, idChild)) {
-                instance_->UpdateCaretFromUIA();
-            }
+        bool updated = instance_->TryUpdateCaretFromThread(eventThread);
+        if (!updated) {
+            updated = instance_->TryUpdateCaretFromAccessible(hwnd, idObject, idChild);
+        }
+        if (!updated) {
+            instance_->UpdateCaretFromUIA();
         }
     } else if (event == EVENT_OBJECT_FOCUS) {
         if (instance_->focus_callback_) {

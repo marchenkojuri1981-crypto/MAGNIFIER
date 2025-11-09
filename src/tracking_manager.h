@@ -49,8 +49,9 @@ public:
 
 private:
     bool TryUpdateCaretFromThread(DWORD event_thread);
+    bool TryUpdateCaretFromFocusedThread();
     bool TryUpdateCaretFromAccessible(HWND hwnd, LONG id_object, LONG id_child);
-    void UpdateCaretFromUIA();
+    bool UpdateCaretFromUIA();
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD eventThread, DWORD eventTime);
     static LRESULT CALLBACK MouseProc(int code, WPARAM wparam, LPARAM lparam);
 
