@@ -4,9 +4,9 @@
 #include <string>
 #include <vector>
 #include <optional>
-#include <initializer_list>
 #include <windows.h>
 #include "magnifier_window.h"
+#include "monitor_manager.h"
 
 class Config;
 class MonitorManager;
@@ -19,8 +19,6 @@ class TrayIcon;
 class SettingsDialog;
 enum class HotkeyAction;
 enum class TrackingMode;
-struct MonitorInfo;
-struct ViewState;
 struct FloatPoint {
     float x;
     float y;
@@ -43,14 +41,24 @@ public:
 private:
     bool Initialize();
     void Shutdown();
-
+    void ParseCommandLine();
     bool InitializeComponents();
-    bool StartMagnifier();
+
+    // Включает лупу: выбирает мониторы, начинает захват, показывает окно. При неудаче лупа
+    // остаётся «включённой, но ждущей»: попытка повторяется из Update(), пока не получится.
+    // announce: показать плашку с часами (при запуске и ручном включении, но не при тихом
+    // восстановлении).
+    bool TryStartMagnifier(bool announce);
     void StopMagnifier();
-    void Update();
-    void UpdateViewState();
-    bool SelectMonitors();
+    void ReportStartFailure(const std::wstring& reason);
+    void NotifyWaiting();
+    bool SelectMonitors(std::wstring& failure);
     bool ConfigureForCurrentMonitors();
+
+    void Update();
+    void RenderFrame(ULONGLONG now);
+    bool RecoverCapture(ULONGLONG now);
+    void UpdateViewState();
     void ApplyCursorBlocking();
     void ReleaseCursorBlocking();
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam);
@@ -64,44 +72,57 @@ private:
     void ToggleInvertColors();
     void ShowCurrentTimeBadge();
     void ForceRestart();
-    void RestartApplication();
+    void RestartApplication(bool automatic);
     void MarkUserActivity();
-    void CheckInactivity();
+    void CheckInactivity(ULONGLONG now);
+    void CheckHooksHealth(ULONGLONG now);
+    void FlushDeferredWork(ULONGLONG now);
+    void SaveConfigNow();
+    void FlushConfig();
+    void ProcessDisplayChange(ULONGLONG now);
+    // Экран сейчас недоступен программам: экран блокировки, запрос UAC, сон.
+    bool ScreenUnavailable(ULONGLONG now);
     void UpdateStatusOverlay();
     void ShowStatusMessage(const std::wstring& text, ULONGLONG duration_ms);
     void QueueStatusMessage(const std::wstring& text, ULONGLONG duration_ms);
     void ShowVersionThenTimeOnStartup();
     std::optional<FloatPoint> ScreenToSource(const POINT& pt) const;
     void OnMouseLeftClick(const POINT& pt);
+    // Возвращает true, если нажатие нужно скрыть от остальных программ.
+    bool OnKeyEvent(WPARAM msg, DWORD vk);
     void ApplyClickMovementLimit(float& x, float& y, ULONGLONG now);
-    bool IsMessengerProcess() const;
     void RestorePreviousCenter();
     void ClearCenterHistory();
     void CenterOnCaretNow(bool ignore_tracking_mode = false);
+    bool FollowsCaret() const;
     void SnapCenterTo(float x, float y, ULONGLONG now, bool ignore_click_limit = false);
     void EnforceMagnifierMonitorExclusivity();
     void EnsureMagnifierTopmost();
     void RequestExit();
-    bool WindowMatchesPatterns(HWND hwnd, const std::initializer_list<const wchar_t*>& patterns) const;
-    std::optional<RECT> GetForegroundWindowRectIfMatches(const std::initializer_list<const wchar_t*>& patterns) const;
+    // Какая из программ с особыми правилами сейчас активна (набор флагов ForegroundApp).
+    unsigned ForegroundAppFlags() const;
+    std::optional<RECT> ForegroundWindowRectIf(unsigned flags) const;
     bool IsPuttyProcess() const;
+    bool IsMessengerProcess() const;
     bool IsWhatsAppProcess() const;
     bool IsTelegramProcess() const;
     bool ShouldForceCaretOnKey(DWORD vk) const;
-    void HandleDisplayConfigurationChange(const wchar_t* reason, bool force_restart);
+    void OnDisplayConfigurationChanged();
     void OnSystemSuspend();
     void OnSystemResume();
+    void OnSessionChange(WPARAM reason);
 
-    void RegisterMessageWindow();
+    bool RegisterMessageWindow();
     static LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
     void OnHotkey(int id);
     void OnSettingsRequested();
     void ToggleMagnifier();
-    void SwapMonitors();
 
     HWND message_window_{};
     HINSTANCE instance_{};
+    UINT taskbar_created_message_{0};
+    bool session_notifications_{false};
 
     std::unique_ptr<Config> config_;
     std::unique_ptr<MonitorManager> monitors_;
@@ -113,26 +134,57 @@ private:
     std::unique_ptr<TrayIcon> tray_;
     std::unique_ptr<SettingsDialog> settings_;
     HMENU tray_menu_{};
+    bool tray_menu_open_{false};
+    ULONGLONG tray_menu_closed_tick_{0};
+    bool settings_open_{false};
 
+    // magnifier_enabled_ — чего хочет пользователь (Ctrl+Alt+M, меню значка).
+    // magnifier_active_ — лупа действительно работает: окно показано, захват настроен.
+    // Включённая, но не работающая лупа ждёт монитор или доступ к экрану и запускается сама.
+    bool magnifier_enabled_{false};
     bool magnifier_active_{false};
     bool ready_{false};
+    ULONGLONG next_start_attempt_tick_{0};
+    int start_failures_{0};
+    std::wstring start_failure_;
+    // Программу запустила её же прежняя копия (плановый перезапуск): стартуем незаметно
+    // и с того же места на экране.
+    bool quiet_start_{false};
+    std::optional<FloatPoint> restore_center_;
 
-    int source_index_{-1};
-    int magnifier_index_{-1};
+    // Выбранные мониторы хранятся копиями: список мониторов может поменяться в любой момент.
+    bool monitors_selected_{false};
+    MonitorInfo source_monitor_{};
+    MonitorInfo magnifier_monitor_{};
+    ULONGLONG display_change_tick_{0};
+    bool suspended_{false};
+    ULONGLONG suspend_tick_{0};
+    ULONGLONG desktop_check_tick_{0};
+    bool desktop_accessible_{true};
+
+    ULONGLONG capture_retry_tick_{0};
+    int capture_failures_{0};
+    bool capture_waits_for_screen_{false};
 
     ViewState view_state_{};
+    ViewState presented_view_{};
+    bool has_presented_{false};
     POINT mouse_position_{};
     POINT caret_position_{};
     RECT focus_rect_{};
 
     float zoom_{2.0f};
-    TrackingMode tracking_mode_;
+    TrackingMode tracking_mode_{};
     ULONGLONG last_caret_tick_{0};
     ULONGLONG last_caret_target_tick_{0};
     ULONGLONG last_mouse_tick_{0};
     ULONGLONG last_focus_tick_{0};
+    // Нажата клавиша, по которой вид обязан встать на каретку (WhatsApp, Telegram, PuTTY).
+    // До этого момента каждое сообщение о положении каретки сразу ставит вид на неё.
+    ULONGLONG forced_center_deadline_{0};
 
     bool cursor_block_enabled_{true};
+    bool cursor_clip_applied_{false};
     ULONGLONG cursor_bypass_until_{0};
     bool bypass_active_{false};
     float current_center_x_{0.0f};
@@ -146,12 +198,18 @@ private:
     float smoothing_factor_{0.45f};
     ULONGLONG control_press_tick_{0};
     bool control_down_{false};
-    bool alt_down_{false};
-    bool ctrl_block_active_{false};
     HKL last_keyboard_layout_{nullptr};
     bool invert_colors_{false};
     ULONGLONG last_user_activity_tick_{0};
     bool restart_pending_{false};
+    ULONGLONG restart_deadline_tick_{0};
+    ULONGLONG next_hook_check_tick_{0};
+    ULONGLONG last_hook_reinstall_tick_{0};
+    ULONGLONG next_window_sweep_tick_{0};
+    // Отложенная работа: её нельзя делать внутри перехватчика мыши (диск, значок в трее).
+    bool config_dirty_{false};
+    ULONGLONG config_dirty_tick_{0};
+    bool zoom_feedback_pending_{false};
     std::wstring status_overlay_text_;
     bool status_overlay_dirty_{true};
     std::optional<std::wstring> pending_status_message_;
@@ -174,8 +232,9 @@ private:
     ULONGLONG end_ignore_inputs_until_{0};
     bool has_putty_anchor_{false};
     FloatPoint putty_anchor_source_{};
-    bool resume_should_start_magnifier_{false};
 
-    const MonitorInfo& SourceMonitor() const;
-    const MonitorInfo& MagnifierMonitor() const;
+    // Ответ ForegroundAppFlags() запоминается ненадолго: он нужен при каждом нажатии клавиши.
+    mutable HWND app_flags_window_{};
+    mutable ULONGLONG app_flags_tick_{0};
+    mutable unsigned app_flags_{0};
 };

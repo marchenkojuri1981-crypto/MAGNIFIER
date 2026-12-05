@@ -1,11 +1,10 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 #include <string>
-#include <optional>
+#include <thread>
 #include <windows.h>
-#include <wrl/client.h>
-#include <UIAutomation.h>
 
 enum class TrackingMode {
     Auto,
@@ -22,6 +21,15 @@ struct TrackingState {
     TrackingMode mode{TrackingMode::Auto};
 };
 
+// Следит за кареткой, мышью и фокусом.
+//
+// Каретку ищем тремя способами, от дешёвого к дорогому:
+//   1. системная каретка Windows (GetGUIThreadInfo) — сразу, без обращения к чужой программе;
+//   2. объект каретки MSAA (OBJID_CARET) — так о ней сообщают Chrome, Edge и программы на их движке;
+//   3. UI Automation (TextPattern) — для программ на Qt, XAML, WPF и т.п.
+// Способы 2 и 3 — это вызовы в чужой процесс: они могут длиться долго или зависнуть вместе
+// с чужой программой. Поэтому они выполняются в отдельном рабочем потоке, а не в потоке,
+// который обслуживает перехват клавиатуры и мыши и рисует картинку.
 class TrackingManager {
 public:
     using CaretCallback = std::function<void(const POINT&)>;
@@ -30,10 +38,14 @@ public:
     using WheelCallback = std::function<bool(int)>;
     using ClickCallback = std::function<void(const POINT&)>;
 
+    // Этим сообщением рабочий поток будит окно приложения, когда нашёл каретку.
+    static constexpr UINT kAsyncResultMessage = WM_APP + 2;
+
     TrackingManager();
     ~TrackingManager();
 
-    void Start();
+    // notify_window получает kAsyncResultMessage; в ответ нужно вызвать DispatchAsyncResults().
+    void Start(HWND notify_window);
     void Stop();
 
     void SetCaretCallback(CaretCallback cb) { caret_callback_ = std::move(cb); }
@@ -44,14 +56,47 @@ public:
 
     void SetMode(TrackingMode mode) { mode_ = mode; }
     TrackingMode Mode() const { return mode_; }
-    std::wstring GetSelectedText() const;
-    void RequestCaretRefresh();
+
+    // До указанного момента (GetTickCount64) за кареткой нужно следить в любом режиме: так
+    // приложение просит о слежении для программ, где вид ставится на каретку принудительно.
+    void FollowCaretUntil(ULONGLONG tick) { follow_caret_until_ = tick; }
+
+    // Вызывается при нажатии клавиши, прямо из перехватчика клавиатуры, поэтому ничего долгого
+    // не делает. Возвращает true, если у активного окна есть системная каретка: её положение
+    // уже передано через CaretCallback. Иначе поиск продолжит рабочий поток, и ответ, если
+    // каретка найдётся, придёт через CaretCallback чуть позже.
+    bool RequestCaretRefresh();
+
+    // Передаёт в CaretCallback то, что нашёл рабочий поток. Вызывать из потока окна.
+    void DispatchAsyncResults();
+
+    // Windows молча снимает перехват мыши, если поток однажды слишком долго не отвечал.
+    // По этим двум функциям приложение замечает это и ставит перехват заново.
+    DWORD LastMouseHookTick() const { return last_mouse_hook_tick_; }
+    void ReinstallMouseHook();
 
 private:
-    bool TryUpdateCaretFromThread(DWORD event_thread);
-    bool TryUpdateCaretFromFocusedThread();
-    bool TryUpdateCaretFromAccessible(HWND hwnd, LONG id_object, LONG id_child);
-    bool UpdateCaretFromUIA();
+    enum ProbeKind : int {
+        kProbeCaretEvent,   // программа сообщила, что её каретка сдвинулась
+        kProbeFocus,        // сменился фокус
+        kProbeTextChange,   // изменилось выделение текста
+        kProbeKeyPress,     // пользователь нажал клавишу
+        kProbeKindCount,
+    };
+
+    struct WorkerShared;
+
+    bool FollowsCaret() const {
+        return mode_ == TrackingMode::Auto || mode_ == TrackingMode::Caret || GetTickCount64() < follow_caret_until_;
+    }
+    bool EmitSystemCaret(DWORD thread_id, bool foreground_only);
+    void EmitCaret(const POINT& point, bool only_if_changed);
+    void OnCaretMoved(HWND hwnd, LONG id_child, DWORD event_thread);
+    void RequestProbe(ProbeKind kind, HWND hwnd, LONG id_child, ULONGLONG delay_ms);
+    void StartWorker();
+    void StopWorker(bool wait);
+    static void WorkerMain(std::shared_ptr<WorkerShared> shared);
+
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD eventThread, DWORD eventTime);
     static LRESULT CALLBACK MouseProc(int code, WPARAM wparam, LPARAM lparam);
 
@@ -60,8 +105,8 @@ private:
     HWINEVENTHOOK caret_hook_{};
     HWINEVENTHOOK focus_hook_{};
     HWINEVENTHOOK text_selection_hook_{};
-    HWINEVENTHOOK value_change_hook_{};
     HHOOK mouse_hook_{};
+    DWORD last_mouse_hook_tick_{0};
 
     CaretCallback caret_callback_;
     MouseCallback mouse_callback_;
@@ -70,6 +115,13 @@ private:
     ClickCallback click_callback_;
 
     TrackingMode mode_{TrackingMode::Auto};
-    bool com_initialized_{false};
-    Microsoft::WRL::ComPtr<IUIAutomation> automation_;
+    ULONGLONG follow_caret_until_{0};
+
+    HWND notify_window_{};
+    std::shared_ptr<WorkerShared> worker_shared_;
+    std::thread worker_;
+    ULONGLONG worker_started_tick_{0};
+
+    bool has_caret_{false};
+    POINT last_caret_point_{};
 };

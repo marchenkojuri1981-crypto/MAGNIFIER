@@ -42,6 +42,7 @@ void CaptureEngine::Shutdown() {
     }
     duplication_.Reset();
     staging_.Reset();
+    has_frame_ = false;
     current_frame_.Reset();
     context_.Reset();
     device_.Reset();
@@ -67,8 +68,10 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
         return std::nullopt;
     }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
-        Logger::Error(L"Desktop duplication access lost");
+        // Обычное дело: экран блокировки, запрос UAC, смена разрешения, полноэкранная игра.
+        Logger::Info(L"Захват экрана прерван системой (DXGI_ERROR_ACCESS_LOST)");
         staging_.Reset();
+        has_frame_ = false;
         frame_acquired_ = false;
         current_frame_.Reset();
         needs_reinitialize_ = true;
@@ -76,9 +79,10 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
         return std::nullopt;
     }
     if (FAILED(hr)) {
-        Logger::Error(L"AcquireNextFrame failed");
+        Logger::Failure(L"AcquireNextFrame: захват экрана остановился", hr);
         duplication_.Reset();
         staging_.Reset();
+        has_frame_ = false;
         frame_acquired_ = false;
         current_frame_.Reset();
         needs_reinitialize_ = true;
@@ -97,6 +101,8 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
     current_frame_->GetDesc(&frame_desc_);
 
     context_->CopyResource(staging_.Get(), current_frame_.Get());
+    has_frame_ = true;
+    last_info_ = info;
 
     duplication_->ReleaseFrame();
     frame_acquired_ = false;
@@ -105,6 +111,13 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
     CaptureFrame frame{};
     frame.texture = staging_.Get();
     frame.info = info;
+    return frame;
+}
+
+CaptureFrame CaptureEngine::LastFrame() const {
+    CaptureFrame frame{};
+    frame.texture = staging_.Get();
+    frame.info = last_info_;
     return frame;
 }
 
@@ -127,6 +140,7 @@ bool CaptureEngine::Reinitialize() {
 
     duplication_.Reset();
     staging_.Reset();
+    has_frame_ = false;
     frame_acquired_ = false;
     current_frame_.Reset();
 
@@ -170,7 +184,7 @@ bool CaptureEngine::EnsureDevice() {
         &context_);
 
     if (FAILED(hr)) {
-        Logger::Error(L"D3D11CreateDevice failed");
+        Logger::Failure(L"D3D11CreateDevice: не удалось создать устройство Direct3D", hr);
         return false;
     }
 
@@ -211,7 +225,7 @@ bool CaptureEngine::CreateDuplication(const MonitorInfo& source) {
     }
 
     if (!matched_output) {
-        Logger::Error(L"Matching output not found");
+        Logger::Error(L"Рабочий экран не найден среди выходов видеокарты, к которой привязано устройство Direct3D");
         return false;
     }
 
@@ -223,7 +237,7 @@ bool CaptureEngine::CreateDuplication(const MonitorInfo& source) {
 
     hr = output1->DuplicateOutput(device_.Get(), &duplication_);
     if (FAILED(hr)) {
-        Logger::Error(L"DuplicateOutput failed");
+        Logger::Failure(L"DuplicateOutput: не удалось начать захват рабочего экрана", hr);
         return false;
     }
 
@@ -243,9 +257,10 @@ bool CaptureEngine::CreateDuplication(const MonitorInfo& source) {
     frame_desc_.MiscFlags = 0;
 
     staging_.Reset();
+    has_frame_ = false;
     hr = device_->CreateTexture2D(&frame_desc_, nullptr, &staging_);
     if (FAILED(hr)) {
-        Logger::Error(L"Failed to create staging texture");
+        Logger::Failure(L"CreateTexture2D: не удалось создать текстуру для кадра", hr);
         return false;
     }
 

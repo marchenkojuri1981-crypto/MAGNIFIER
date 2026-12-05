@@ -8,24 +8,40 @@ TrayIcon::~TrayIcon() {
 }
 
 bool TrayIcon::Create(HWND hwnd) {
+    hwnd_ = hwnd;
+
+    nid_ = {};
     nid_.cbSize = sizeof(nid_);
     nid_.hWnd = hwnd;
-    nid_.uID = 1;
-    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid_.uCallbackMessage = WM_APP + 1;
+    nid_.uID = kIconId;
+    // NIF_SHOWTIP: значок работает в «версии 4», а в ней без этого флага подсказка не показывается.
+    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    nid_.uCallbackMessage = kCallbackMessage;
     HINSTANCE instance = GetModuleHandleW(nullptr);
     HICON icon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
     if (!icon) {
         icon = LoadIconW(nullptr, IDI_APPLICATION);
     }
     nid_.hIcon = icon;
-    lstrcpyW(nid_.szTip, L"Electronic Magnifier");
-    nid_.uVersion = NOTIFYICON_VERSION_4;
+    lstrcpynW(nid_.szTip, tooltip_.c_str(), ARRAYSIZE(nid_.szTip));
+
     created_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
     if (created_) {
+        nid_.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid_);
     }
     return created_;
+}
+
+bool TrayIcon::Recreate() {
+    if (!hwnd_) {
+        return false;
+    }
+    if (created_) {
+        Shell_NotifyIconW(NIM_DELETE, &nid_);
+        created_ = false;
+    }
+    return Create(hwnd_);
 }
 
 void TrayIcon::Destroy() {
@@ -47,10 +63,14 @@ void TrayIcon::ShowNotification(const std::wstring& title, const std::wstring& m
 }
 
 void TrayIcon::SetTooltip(const std::wstring& text) {
+    if (text == tooltip_) {
+        return; // Проводник лишний раз не беспокоим: это вызов в другой процесс
+    }
+    tooltip_ = text;
     if (!created_) {
         return;
     }
-    nid_.uFlags = NIF_TIP;
-    lstrcpynW(nid_.szTip, text.c_str(), ARRAYSIZE(nid_.szTip));
+    nid_.uFlags = NIF_TIP | NIF_SHOWTIP;
+    lstrcpynW(nid_.szTip, tooltip_.c_str(), ARRAYSIZE(nid_.szTip));
     Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }

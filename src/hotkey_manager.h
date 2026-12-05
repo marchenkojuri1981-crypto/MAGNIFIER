@@ -10,7 +10,6 @@ enum class HotkeyAction {
     ZoomOut,
     SwitchMode,
     ToggleInvert,
-    SwapMonitors,
     ToggleMousePassThrough,
     OpenSettings,
     ForceRestart,

@@ -7,6 +7,7 @@
 #include <dwmapi.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -67,8 +68,13 @@ bool MagnifierWindow::Initialize(HWND parent, ID3D11Device* device, ID3D11Device
 }
 
 void MagnifierWindow::Shutdown() {
-    swap_chain_.Reset();
     rtv_.Reset();
+    if (context_) {
+        // Контекст рисования ещё держит привязанными буферы окна и текстуры: отпускаем их.
+        context_->ClearState();
+        context_->Flush();
+    }
+    swap_chain_.Reset();
     sampler_.Reset();
     overlay_texture_.Reset();
     overlay_srv_.Reset();
@@ -76,8 +82,15 @@ void MagnifierWindow::Shutdown() {
     status_overlay_srv_.Reset();
     status_overlay_expire_tick_ = 0;
 
+    cursor_texture_.Reset();
+    cursor_srv_.Reset();
+    last_cursor_ = nullptr;
+
+    vertex_buffer_.Reset();
+    pointer_vertex_buffer_.Reset();
     index_buffer_.Reset();
     constant_buffer_.Reset();
+    blend_state_.Reset();
     vertex_shader_.Reset();
     pixel_shader_.Reset();
     input_layout_.Reset();
@@ -86,6 +99,9 @@ void MagnifierWindow::Shutdown() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+
+    context_.Reset();
+    device_.Reset();
 }
 
 bool MagnifierWindow::AttachToMonitor(const MonitorInfo& monitor) {
@@ -105,11 +121,14 @@ bool MagnifierWindow::AttachToMonitor(const MonitorInfo& monitor) {
 }
 
 void MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& state) {
-    if (!swap_chain_) {
+    if (!swap_chain_ || !frame.texture) {
         return;
     }
 
     ResizeIfNeeded();
+    if (!rtv_) {
+        return;
+    }
     view_state_ = state;
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
@@ -183,9 +202,39 @@ void MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& s
         cursor_visible_ = false;
     }
 
+    ExpireOverlays();
     DrawLayoutOverlay();
 
     swap_chain_->Present(1, 0);
+    overlay_dirty_ = false;
+}
+
+bool MagnifierWindow::NeedsRedraw() const {
+    if (overlay_dirty_) {
+        return true;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (overlay_srv_ && overlay_expire_tick_ != 0 && now >= overlay_expire_tick_) {
+        return true;
+    }
+    if (status_overlay_srv_ && status_overlay_expire_tick_ != 0 && now >= status_overlay_expire_tick_) {
+        return true;
+    }
+    return false;
+}
+
+void MagnifierWindow::ExpireOverlays() {
+    const ULONGLONG now = GetTickCount64();
+    if (overlay_srv_ && overlay_expire_tick_ != 0 && now >= overlay_expire_tick_) {
+        overlay_srv_.Reset();
+        overlay_texture_.Reset();
+        overlay_expire_tick_ = 0;
+    }
+    if (status_overlay_srv_ && status_overlay_expire_tick_ != 0 && now >= status_overlay_expire_tick_) {
+        status_overlay_srv_.Reset();
+        status_overlay_texture_.Reset();
+        status_overlay_expire_tick_ = 0;
+    }
 }
 
 LRESULT CALLBACK MagnifierWindow::WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -237,7 +286,7 @@ bool MagnifierWindow::CreateSwapChain() {
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
 
-    if (FAILED(factory->CreateSwapChainForHwnd(device_, hwnd_, &desc, nullptr, nullptr, &swap_chain_))) {
+    if (FAILED(factory->CreateSwapChainForHwnd(device_.Get(), hwnd_, &desc, nullptr, nullptr, &swap_chain_))) {
         Logger::Error(L"CreateSwapChainForHwnd failed");
         return false;
     }
@@ -423,6 +472,10 @@ void MagnifierWindow::ResizeIfNeeded() {
         return;
     }
 
+    // Буферы нельзя менять, пока на них кто-то ссылается, в том числе контекст рисования.
+    if (context_) {
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+    }
     rtv_.Reset();
 
     window_size_ = new_size;
@@ -977,6 +1030,7 @@ bool MagnifierWindow::CreateOverlayTexture(const std::wstring& text, const SIZE&
 }
 
 void MagnifierWindow::ShowLayoutOverlay(const std::wstring& text, ULONGLONG duration_ms) {
+    overlay_dirty_ = true;
     if (text.empty() || duration_ms == 0) {
         overlay_srv_.Reset();
         overlay_texture_.Reset();
@@ -994,6 +1048,7 @@ void MagnifierWindow::ShowLayoutOverlay(const std::wstring& text, ULONGLONG dura
 }
 
 void MagnifierWindow::SetStatusBadge(const std::wstring& text, ULONGLONG duration_ms) {
+    overlay_dirty_ = true;
     if (text.empty() || duration_ms == 0) {
         status_overlay_srv_.Reset();
         status_overlay_texture_.Reset();

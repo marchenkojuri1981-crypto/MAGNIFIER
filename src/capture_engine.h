@@ -21,8 +21,14 @@ public:
     bool InitializeForMonitor(const MonitorInfo& source);
     void Shutdown();
 
+    // Новый кадр рабочего экрана, если он есть. Пока на экране ничего не меняется, кадров нет.
     std::optional<CaptureFrame> AcquireFrame();
     void ReleaseFrame();
+
+    // Последний полученный кадр. Нужен, чтобы перерисовать лупу, когда изменился только масштаб,
+    // положение вида или плашка, а сам рабочий экран остался прежним.
+    bool HasFrame() const { return has_frame_ && staging_; }
+    CaptureFrame LastFrame() const;
 
     bool NeedsReinitialize() const { return needs_reinitialize_; }
     bool Reinitialize();
@@ -42,6 +48,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> current_frame_;
     bool frame_acquired_{false};
+    bool has_frame_{false};
+    DXGI_OUTDUPL_FRAME_INFO last_info_{};
     DXGI_OUTPUT_DESC output_desc_{};
     D3D11_TEXTURE2D_DESC frame_desc_{};
     std::optional<MonitorInfo> source_monitor_;

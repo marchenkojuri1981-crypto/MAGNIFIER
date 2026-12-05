@@ -33,6 +33,10 @@ public:
     void ShowLayoutOverlay(const std::wstring& text, ULONGLONG duration_ms);
     void SetStatusBadge(const std::wstring& text, ULONGLONG duration_ms);
 
+    // Нужно ли перерисовать окно, даже если рабочий экран не менялся:
+    // плашка появилась, сменилась или её время вышло.
+    bool NeedsRedraw() const;
+
     HWND hwnd() const { return hwnd_; }
 
 private:
@@ -43,6 +47,7 @@ private:
     void ResizeIfNeeded();
     bool UpdateCursorTexture();
     void DrawCursor(const ViewState& state);
+    void ExpireOverlays();
     void DrawLayoutOverlay();
     void DrawStatusOverlay();
     void DrawTexturedQuad(ID3D11ShaderResourceView* srv, float left_px, float top_px, float right_px, float bottom_px);
@@ -66,8 +71,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
     Microsoft::WRL::ComPtr<ID3D11BlendState> blend_state_;
 
-    ID3D11Device* device_{};
-    ID3D11DeviceContext* context_{};
+    // Устройство и контекст держим по счётчику ссылок: окно лупы может пережить объект
+    // захвата, который их создал (захват пересоздаётся, а прежнее окно ещё не заменено).
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     SIZE window_size_{};
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cursor_texture_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> cursor_srv_;
@@ -83,4 +90,5 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> status_overlay_srv_;
     SIZE status_overlay_size_{400, 400};
     ULONGLONG status_overlay_expire_tick_{0};
+    bool overlay_dirty_{false};
 };

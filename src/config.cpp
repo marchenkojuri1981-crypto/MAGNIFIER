@@ -3,7 +3,7 @@
 #include "tracking_manager.h"
 
 #include <fstream>
-#include <ShlObj.h>
+#include <shlobj.h>
 
 namespace fs = std::filesystem;
 

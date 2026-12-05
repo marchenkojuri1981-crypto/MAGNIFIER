@@ -1,3 +1,32 @@
+#include <winver.h>
 #include "../src/resource.h"
+#include "../src/version.h"
 
 IDI_APP_ICON ICON "magnifier.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION EM_VERSION_MAJOR, EM_VERSION_MINOR, 0, 0
+PRODUCTVERSION EM_VERSION_MAJOR, EM_VERSION_MINOR, 0, 0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Electronic Magnifier"
+            VALUE "FileVersion", EM_VERSION_TEXT
+            VALUE "InternalName", "ElectronicMagnifier"
+            VALUE "OriginalFilename", "ElectronicMagnifier.exe"
+            VALUE "ProductName", "Electronic Magnifier"
+            VALUE "ProductVersion", EM_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

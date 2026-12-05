@@ -12,7 +12,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_definitions(-DUNICODE -D_UNICODE -DNOMINMAX)
 
-add_executable(ElectronicMagnifier
+add_executable(ElectronicMagnifier WIN32
     src/main.cpp
     src/app.cpp
     src/monitor_manager.cpp
@@ -32,11 +32,19 @@ target_include_directories(ElectronicMagnifier PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+    ${CMAKE_CURRENT_SOURCE_DIR}/resources
 )
 
 if (MSVC)
-    target_compile_options(ElectronicMagnifier PRIVATE /W4 /permissive- /Zc:__cplusplus)
+    # /utf-8: исходники сохранены в UTF-8 без BOM, без этого ключа русские строки
+    # компилятор читает в системной кодировке и они превращаются в «кракозябры».
+    target_compile_options(ElectronicMagnifier PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8)
     target_link_options(ElectronicMagnifier PRIVATE /SUBSYSTEM:WINDOWS)
+else()
+    # MinGW-w64 (в том числе кросс-сборка из Linux): точка входа wWinMain и
+    # статическая линковка, чтобы exe не требовал DLL рантайма GCC.
+    target_compile_options(ElectronicMagnifier PRIVATE -Wall -Wextra -municode)
+    target_link_options(ElectronicMagnifier PRIVATE -municode -static)
 endif()
 
 target_link_libraries(ElectronicMagnifier PRIVATE
@@ -54,8 +62,12 @@ target_link_libraries(ElectronicMagnifier PRIVATE
     oleacc
     comctl32
     dwmapi
-    uiautomationcore
+    wtsapi32
 )
+
+if (MSVC)
+    target_link_libraries(ElectronicMagnifier PRIVATE uiautomationcore)
+endif()
 
 add_executable(StopMagnifier
     src/stop_magnifier.cpp
@@ -64,3 +76,9 @@ add_executable(StopMagnifier
 target_link_libraries(StopMagnifier PRIVATE
     user32
 )
+
+if (MSVC)
+    target_compile_options(StopMagnifier PRIVATE /utf-8)
+else()
+    target_link_options(StopMagnifier PRIVATE -static)
+endif()

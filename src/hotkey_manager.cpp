@@ -1,5 +1,9 @@
 #include "hotkey_manager.h"
 
+#include "logger.h"
+
+#include <string>
+
 HotkeyManager::HotkeyManager() = default;
 HotkeyManager::~HotkeyManager() = default;
 
@@ -48,5 +52,9 @@ void HotkeyManager::RegisterCombo(HWND target, UINT modifiers, UINT key, HotkeyA
     UINT id = next_id_++;
     if (RegisterHotKey(target, static_cast<int>(id), modifiers, key)) {
         hotkeys_[id] = action;
+    } else {
+        // Обычная причина — это сочетание уже занято другой программой.
+        Logger::Failure(L"Не удалось занять сочетание клавиш Ctrl+Alt+(код клавиши " + std::to_wstring(key) + L")",
+            static_cast<long>(GetLastError()));
     }
 }
