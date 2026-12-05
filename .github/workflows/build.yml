@@ -1,0 +1,46 @@
+name: Build
+
+# Сборка под Windows компилятором MSVC. Готовые exe лежат на странице запуска (Actions →
+# нужный запуск → Artifacts) в архиве ElectronicMagnifier-<версия>.
+on:
+  push:
+    branches:
+      - main
+      - 'claude/**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        # MultiThreaded: библиотека времени выполнения вшита в exe, отдельно ставить
+        # Visual C++ Redistributable на компьютер не нужно.
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect
+        id: collect
+        shell: pwsh
+        run: |
+          $match = Select-String -Path src/version.h -Pattern 'EM_VERSION_TEXT\s+"([^"]+)"'
+          $version = $match.Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build/Release/ElectronicMagnifier.exe "dist/ElectronicMagnifier-$version.exe"
+          Copy-Item build/Release/StopMagnifier.exe dist/STOP-magnifier.exe
+          Get-FileHash dist/*.exe -Algorithm SHA256 | Format-List
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ElectronicMagnifier-${{ steps.collect.outputs.version }}
+          path: dist/
+          if-no-files-found: error
