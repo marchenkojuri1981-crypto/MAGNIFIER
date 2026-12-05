@@ -986,14 +986,17 @@ void TestCapture() {
     window_class.lpfnWndProc = &CursorWindowProc;
     window_class.hInstance = GetModuleHandleW(nullptr);
     window_class.lpszClassName = L"ElectronicMagnifierPointerTest";
-    window_class.hbrBackground = static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH));
+    // Окно того же цвета, что и «рабочий экран» в проверках отрисовки: красный 200, зелёный 100,
+    // синий 50. На таком фоне видно всё: и прозрачность, и переворот цвета.
+    HBRUSH background = CreateSolidBrush(RGB(200, 100, 50));
+    window_class.hbrBackground = background;
     RegisterClassExW(&window_class);
 
     const int centre_x = (primary->bounds.left + primary->bounds.right) / 2;
     const int centre_y = (primary->bounds.top + primary->bounds.bottom) / 2;
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         window_class.lpszClassName, L"", WS_POPUP | WS_VISIBLE,
-        centre_x - 150, centre_y - 150, 300, 300, nullptr, nullptr, window_class.hInstance, nullptr);
+        centre_x - 200, centre_y - 200, 400, 400, nullptr, nullptr, window_class.hInstance, nullptr);
     if (!hwnd) {
         Note("Screen capture: the test window was not created - skipped");
         return;
@@ -1020,14 +1023,11 @@ void TestCapture() {
 
     std::string summary = std::string("Screen capture: Desktop Duplication works; the system pointer is ") +
         (showing ? "shown" : "hidden") + ".";
-    int received = 0;
-    for (const Probe& probe : probes) {
-        if (!probe.cursor) {
-            continue;
-        }
-        g_window_cursor = probe.cursor;
+
+    // Ставит в окне проверки заданный указатель и ждёт, пока захват экрана передаст его форму.
+    auto wait_for_shape = [&](HCURSOR cursor) {
+        g_window_cursor = cursor;
         const uint64_t before = capture.Pointer().serial;
-        bool got = false;
         const ULONGLONG deadline = GetTickCount64() + 2500;
         int step = 0;
         while (GetTickCount64() < deadline) {
@@ -1039,11 +1039,19 @@ void TestCapture() {
             }
             capture.AcquireFrame();
             const CapturedPointer& pointer = capture.Pointer();
-            if (pointer.serial != before && pointer.cursor == probe.cursor) {
-                got = true;
-                break;
+            if (pointer.serial != before && pointer.cursor == cursor) {
+                return true;
             }
         }
+        return false;
+    };
+
+    int received = 0;
+    for (const Probe& probe : probes) {
+        if (!probe.cursor) {
+            continue;
+        }
+        const bool got = wait_for_shape(probe.cursor);
 
         PointerLayers from_gdi;
         const bool gdi_ok = ReadPointerWithGdi(probe.cursor, from_gdi);
@@ -1091,11 +1099,118 @@ void TestCapture() {
         }
     }
     summary += " Shapes received: " + std::to_string(received) + " of " + std::to_string(probes.size()) + ".";
+
+    // Сквозная проверка: настоящий кадр захвата и настоящий указатель, нарисованные окном лупы
+    // так же, как это делает сама программа. Показанная часть экрана — 256x144 точки вокруг
+    // указателя, увеличенные в 5 раз.
+    MagnifierWindow magnifier;
+    if (received > 0 && magnifier.Initialize(nullptr, capture.Device(), capture.Context())) {
+        SetWindowPos(magnifier.hwnd(), nullptr, 0, 0, 1280, 720, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+
+        struct Expected {
+            int u; // точка изображения указателя
+            int v;
+            int red;
+            int green;
+            int blue;
+            const char* what;
+        };
+        auto end_to_end = [&](const Probe& probe, bool mono) {
+            const std::string name = probe.name;
+            if (!probe.cursor || !wait_for_shape(probe.cursor)) {
+                summary += " [end-to-end " + name + ": no shape]";
+                return;
+            }
+            // Мышь больше не двигаем: даём системе дорисовать экран и забираем свежие кадры.
+            for (int i = 0; i < 12; ++i) {
+                PumpMessages();
+                capture.AcquireFrame();
+            }
+            POINT position{};
+            GetCursorPos(&position);
+            const CapturedPointer& pointer = capture.Pointer();
+            if (!capture.HasFrame() || pointer.cursor != probe.cursor) {
+                summary += " [end-to-end " + name + ": no frame or the pointer has changed]";
+                return;
+            }
+
+            ViewState state{};
+            const int left = position.x - primary->bounds.left - 128;
+            const int top = position.y - primary->bounds.top - 72;
+            state.source_region = RECT{left, top, left + 256, top + 144};
+            state.zoom = 5.0f;
+            state.cursor_visible = true;
+            state.cursor_x = static_cast<float>(position.x - primary->bounds.left);
+            state.cursor_y = static_cast<float>(position.y - primary->bounds.top);
+
+            std::vector<uint32_t> pixels;
+            SIZE size{};
+            if (!magnifier.RenderToPixels(capture.LastFrame(), state, pointer, nullptr, pixels, size) ||
+                size.cx != 1280 || size.cy != 720) {
+                Warn("end-to-end " + name + ": the frame was not drawn");
+                return;
+            }
+            auto at = [&](int x, int y) {
+                return pixels[static_cast<size_t>(y) * 1280 + static_cast<size_t>(x)];
+            };
+            const uint32_t far_pixel = at(6, 6);
+            if (!NearColor(far_pixel, 200, 100, 50, 8)) {
+                summary += " [end-to-end " + name + ": the test window is not in the captured frame, got " +
+                    Hex(far_pixel) + "]";
+                return;
+            }
+
+            std::vector<Expected> expected;
+            if (mono) {
+                expected = {
+                    {4, 4, 0, 0, 0, "black part"},
+                    {28, 4, 255, 255, 255, "white part"},
+                    {4, 28, 200, 100, 50, "transparent part"},
+                };
+                // Точки, переворачивающие цвет. Если Windows рисует указатель отдельно от картинки,
+                // цвет экрана под ними должен быть перевёрнут ровно один раз.
+                if (pointer.drawn_by_system) {
+                    expected.push_back({28, 28, 55, 155, 205, "inverting part"});
+                } else {
+                    expected.push_back({28, 28, 0, 0, 0, "inverting part (drawn black)"});
+                }
+            } else {
+                expected = {
+                    {2, 2, 200, 100, 50, "transparent corner"},
+                    {61, 61, 200, 100, 50, "opposite transparent corner"},
+                    {32, 32, 255, 255, 255, "opaque centre"},
+                    {32, 12, 228, 50, 25, "half-transparent band"},
+                    {32, 52, 125, 62, 31, "shadow"},
+                };
+            }
+
+            std::string problems;
+            for (const Expected& item : expected) {
+                const int x = (128 - pointer.layers.hotspot_x + item.u) * 5 + 2;
+                const int y = (72 - pointer.layers.hotspot_y + item.v) * 5 + 2;
+                const uint32_t pixel = at(x, y);
+                if (!NearColor(pixel, item.red, item.green, item.blue, 8)) {
+                    problems += std::string(" ") + item.what + " is " + Hex(pixel) + ";";
+                }
+            }
+            const char* source = magnifier.CurrentPointerSource() == PointerSource::Capture ? "capture"
+                : magnifier.CurrentPointerSource() == PointerSource::Gdi ? "GDI" : "none";
+            if (problems.empty()) {
+                summary += " [end-to-end " + name + " ok, shape from " + source + "]";
+            } else {
+                Warn("end-to-end " + name + " (shape from " + source + "):" + problems);
+            }
+        };
+        end_to_end(probes[3], false);
+        end_to_end(probes[4], true);
+    }
     Note(summary);
 
     g_window_cursor = nullptr;
     DestroyWindow(hwnd);
     PumpMessages();
+    UnregisterClassW(window_class.lpszClassName, window_class.hInstance);
+    DeleteObject(background);
     for (const Probe& probe : probes) {
         if (probe.owned && probe.cursor) {
             DestroyCursor(probe.cursor);
