@@ -3,18 +3,37 @@
 #include "capture_engine.h"
 #include "monitor_manager.h"
 #include "resource.h"
+#include "system_pointer.h"
 
 #include <dwmapi.h>
 #include <d3dcompiler.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "logger.h"
 
 namespace {
 constexpr wchar_t kMagnifierWindowClass[] = L"ElectronicMagnifierWindow";
+
+// Указатель в системе сменился, а новой формы от захвата экрана ещё нет: столько ждём её,
+// прежде чем взять форму запасным путём (через GDI). Обычно новая форма приходит со следующим
+// же кадром.
+constexpr ULONGLONG kPointerShapeGraceMs = 150;
+// Как часто повторять чтение указателя через GDI, если оно не удалось.
+constexpr ULONGLONG kPointerGdiRetryMs = 500;
+constexpr float kMinPointerScale = 0.5f;
+constexpr float kMaxPointerScale = 8.0f;
+
+// Сторона плашки на экране высотой 1080 точек. На экранах крупнее (4K, 8K) плашка растёт
+// вместе с экраном и занимает ту же его долю; меньше этого размера она не становится.
+constexpr int kBadgeBaseSide = 400;
+constexpr int kBadgeBaseScreen = 1080;
+constexpr int kBadgeMaxSide = 4096;
+constexpr int kBadgeMinFont = 12;
 }
 
 MagnifierWindow::MagnifierWindow() = default;
@@ -82,15 +101,21 @@ void MagnifierWindow::Shutdown() {
     status_overlay_srv_.Reset();
     status_overlay_expire_tick_ = 0;
 
-    cursor_texture_.Reset();
-    cursor_srv_.Reset();
-    last_cursor_ = nullptr;
+    pointer_color_srv_.Reset();
+    pointer_invert_srv_.Reset();
+    pointer_texture_source_ = PointerSource::None;
+    pointer_texture_serial_ = 0;
+    pointer_stale_serial_ = 0;
+    pointer_grace_active_ = false;
+    gdi_cursor_ = nullptr;
+    gdi_valid_ = false;
 
     vertex_buffer_.Reset();
     pointer_vertex_buffer_.Reset();
     index_buffer_.Reset();
     constant_buffer_.Reset();
     blend_state_.Reset();
+    invert_blend_state_.Reset();
     vertex_shader_.Reset();
     pixel_shader_.Reset();
     input_layout_.Reset();
@@ -120,14 +145,72 @@ bool MagnifierWindow::AttachToMonitor(const MonitorInfo& monitor) {
     return true;
 }
 
-void MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& state) {
+bool MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& state, const CapturedPointer& pointer) {
+    if (!Render(frame, state, pointer, nullptr)) {
+        return false;
+    }
+
+    const HRESULT hr = swap_chain_->Present(1, 0);
+    overlay_dirty_ = false;
+    if (FAILED(hr)) {
+        Logger::Failure(L"Present: не удалось показать кадр на экране лупы", hr);
+        return false;
+    }
+    return true;
+}
+
+bool MagnifierWindow::RenderToPixels(const CaptureFrame& frame, const ViewState& state, const CapturedPointer& pointer,
+    const PointerLayers* pointer_override, std::vector<uint32_t>& pixels, SIZE& size) {
+    if (!Render(frame, state, pointer, pointer_override)) {
+        return false;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> back_buffer;
+    if (FAILED(swap_chain_->GetBuffer(0, IID_PPV_ARGS(&back_buffer)))) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    back_buffer->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> copy;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &copy))) {
+        return false;
+    }
+    context_->CopyResource(copy.Get(), back_buffer.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context_->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+        return false;
+    }
+    const size_t width = desc.Width;
+    const size_t height = desc.Height;
+    pixels.resize(width * height);
+    for (size_t y = 0; y < height; ++y) {
+        std::memcpy(pixels.data() + y * width,
+            static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch, width * sizeof(uint32_t));
+    }
+    context_->Unmap(copy.Get(), 0);
+
+    size.cx = static_cast<LONG>(desc.Width);
+    size.cy = static_cast<LONG>(desc.Height);
+    return true;
+}
+
+bool MagnifierWindow::Render(const CaptureFrame& frame, const ViewState& state, const CapturedPointer& pointer,
+    const PointerLayers* pointer_override) {
+    pointer_grace_active_ = false;
     if (!swap_chain_ || !frame.texture) {
-        return;
+        return false;
     }
 
     ResizeIfNeeded();
     if (!rtv_) {
-        return;
+        return false;
     }
     view_state_ = state;
 
@@ -141,7 +224,7 @@ void MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& s
     srv_desc.Texture2D.MipLevels = 1;
 
     if (FAILED(device_->CreateShaderResourceView(frame.texture, &srv_desc, &srv))) {
-        return;
+        return false;
     }
 
     float tex_width = static_cast<float>(desc.Width);
@@ -196,17 +279,22 @@ void MagnifierWindow::PresentFrame(const CaptureFrame& frame, const ViewState& s
 
     context_->DrawIndexed(6, 0, 0);
 
-    if (state.cursor_visible && UpdateCursorTexture()) {
-        DrawCursor(state);
-    } else if (!state.cursor_visible) {
-        cursor_visible_ = false;
+    bool pointer_ready = false;
+    if (pointer_override) {
+        // Проверочный режим: рисуем заданный указатель, не спрашивая систему.
+        pointer_texture_source_ = PointerSource::None;
+        pointer_ready = BuildPointerTextures(*pointer_override,
+            pointer_override->HasInvert() && !pointer.drawn_by_system);
+    } else if (state.cursor_visible) {
+        pointer_ready = PreparePointer(pointer);
+    }
+    if (pointer_ready) {
+        DrawPointer(state);
     }
 
     ExpireOverlays();
     DrawLayoutOverlay();
-
-    swap_chain_->Present(1, 0);
-    overlay_dirty_ = false;
+    return true;
 }
 
 bool MagnifierWindow::NeedsRedraw() const {
@@ -218,6 +306,11 @@ bool MagnifierWindow::NeedsRedraw() const {
         return true;
     }
     if (status_overlay_srv_ && status_overlay_expire_tick_ != 0 && now >= status_overlay_expire_tick_) {
+        return true;
+    }
+    // Форма указателя устарела, а новая от захвата экрана так и не пришла: пора перерисовать
+    // кадр с указателем, взятым запасным путём.
+    if (pointer_grace_active_ && now - pointer_stale_tick_ >= kPointerShapeGraceMs) {
         return true;
     }
     return false;
@@ -249,6 +342,12 @@ LRESULT CALLBACK MagnifierWindow::WindowProc(HWND hwnd, UINT msg, WPARAM wparam,
         if (msg == WM_SIZE) {
             self->ResizeIfNeeded();
         }
+    }
+
+    if (msg == WM_CLOSE) {
+        // Окно лупы закрывает только сама программа (DestroyWindow). Иначе случайное Alt+F4,
+        // пока окно активно, оставило бы экран лупы пустым при «работающей» лупе.
+        return 0;
     }
 
     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -436,9 +535,12 @@ bool MagnifierWindow::CreatePipeline() {
         return false;
     }
 
+    // Обычное наложение. Цвет слоя уже умножен на его непрозрачность, поэтому
+    // итог = слой + экран * (1 - непрозрачность слоя). При таком правиле увеличенные края
+    // указателя остаются чистыми, без тёмной каймы.
     D3D11_BLEND_DESC blend_desc{};
     blend_desc.RenderTarget[0].BlendEnable = TRUE;
-    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
     blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
@@ -446,6 +548,23 @@ bool MagnifierWindow::CreatePipeline() {
     blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
     blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(device_->CreateBlendState(&blend_desc, &blend_state_))) {
+        return false;
+    }
+
+    // Наложение «переворотом», как у текстового указателя Windows:
+    // итог = слой * (1 - экран) + экран * (1 - слой). Белая точка слоя заменяет цвет экрана
+    // на противоположный, чёрная ничего не меняет.
+    D3D11_BLEND_DESC invert_desc{};
+    invert_desc.RenderTarget[0].BlendEnable = TRUE;
+    invert_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_INV_DEST_COLOR;
+    invert_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_COLOR;
+    invert_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    invert_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    invert_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    invert_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    invert_desc.RenderTarget[0].RenderTargetWriteMask =
+        D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+    if (FAILED(device_->CreateBlendState(&invert_desc, &invert_blend_state_))) {
         return false;
     }
 
@@ -491,250 +610,212 @@ void MagnifierWindow::ResizeIfNeeded() {
     }
 }
 
-bool MagnifierWindow::UpdateCursorTexture() {
+void MagnifierWindow::SetPointerScale(float scale) {
+    if (!(scale >= kMinPointerScale)) { // сюда же попадает «не число»
+        scale = scale > 0.0f ? kMinPointerScale : 1.0f;
+    }
+    pointer_scale_ = std::min(scale, kMaxPointerScale);
+}
+
+std::wstring MagnifierWindow::PointerDescription() const {
+    std::wstring text = std::to_wstring(pointer_size_.cx) + L"x" + std::to_wstring(pointer_size_.cy);
+    if (pointer_invert_srv_) {
+        text += L", с переворотом цвета";
+    } else if (pointer_texture_flat_) {
+        text += L", переворот цвета заменён чёрным с белой каймой";
+    }
+    return text;
+}
+
+// Выбирает, какое изображение указателя рисовать, и готовит его текстуры.
+//
+// Основной источник — форма, которую Windows передаёт вместе с кадрами захвата экрана: это
+// ровно тот указатель, который виден на рабочем экране, в его настоящем размере (в том числе
+// увеличенный в «Специальных возможностях» и подогнанный под масштаб экрана). Запасной
+// источник — чтение указателя через GDI: пока форма от захвата ещё не пришла или устарела.
+bool MagnifierWindow::PreparePointer(const CapturedPointer& captured) {
     CURSORINFO cursor_info{};
     cursor_info.cbSize = sizeof(cursor_info);
-    if (!GetCursorInfo(&cursor_info) || !(cursor_info.flags & CURSOR_SHOWING)) {
-        cursor_visible_ = false;
+    if (!GetCursorInfo(&cursor_info) || !(cursor_info.flags & CURSOR_SHOWING) || !cursor_info.hCursor) {
         return false;
     }
 
-    cursor_visible_ = true;
+    const ULONGLONG now = GetTickCount64();
 
-    if (cursor_info.hCursor != last_cursor_ || !cursor_srv_) {
-        HCURSOR cursor_copy = CopyIcon(cursor_info.hCursor);
-        if (!cursor_copy) {
-            cursor_visible_ = false;
-            return false;
-        }
-
-        ICONINFO icon_info{};
-        if (!GetIconInfo(cursor_copy, &icon_info)) {
-            DestroyIcon(cursor_copy);
-            cursor_visible_ = false;
-            return false;
-        }
-
-        BITMAP bmp{};
-        int width = 0;
-        int height = 0;
-        if (icon_info.hbmColor) {
-            if (GetObject(icon_info.hbmColor, sizeof(bmp), &bmp) == 0) {
-                DeleteObject(icon_info.hbmColor);
-                if (icon_info.hbmMask) {
-                    DeleteObject(icon_info.hbmMask);
-                }
-                DestroyIcon(cursor_copy);
-                cursor_visible_ = false;
-                return false;
-            }
-            width = bmp.bmWidth;
-            height = bmp.bmHeight;
-        } else if (icon_info.hbmMask) {
-            if (GetObject(icon_info.hbmMask, sizeof(bmp), &bmp) == 0) {
-                DeleteObject(icon_info.hbmMask);
-                DestroyIcon(cursor_copy);
-                cursor_visible_ = false;
-                return false;
-            }
-            width = bmp.bmWidth;
-            height = bmp.bmHeight / 2;
+    const bool have_captured = captured.serial != 0 && !captured.layers.Empty();
+    bool use_captured = false;
+    if (have_captured) {
+        if (captured.cursor == cursor_info.hCursor) {
+            use_captured = true;
+            pointer_stale_serial_ = 0;
         } else {
-            DestroyIcon(cursor_copy);
-            cursor_visible_ = false;
-            return false;
-        }
-
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = width;
-        bmi.bmiHeader.biHeight = -height;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HDC hdc = CreateCompatibleDC(nullptr);
-        if (!hdc) {
-            if (icon_info.hbmColor) {
-                DeleteObject(icon_info.hbmColor);
+            // Указатель в системе уже другой. Новая форма обычно приходит со следующим кадром;
+            // до тех пор рисуем прежнюю, чтобы указатель не мигал.
+            if (pointer_stale_serial_ != captured.serial) {
+                pointer_stale_serial_ = captured.serial;
+                pointer_stale_tick_ = now;
             }
-            if (icon_info.hbmMask) {
-                DeleteObject(icon_info.hbmMask);
-            }
-            DestroyIcon(cursor_copy);
-            cursor_visible_ = false;
-            return false;
+            use_captured = now - pointer_stale_tick_ < kPointerShapeGraceMs;
+            pointer_grace_active_ = use_captured;
         }
-
-        HBITMAP dib = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib || !bits) {
-            if (dib) {
-                DeleteObject(dib);
-            }
-            DeleteDC(hdc);
-            if (icon_info.hbmColor) {
-                DeleteObject(icon_info.hbmColor);
-            }
-            if (icon_info.hbmMask) {
-                DeleteObject(icon_info.hbmMask);
-            }
-            DestroyIcon(cursor_copy);
-            cursor_visible_ = false;
-            return false;
-        }
-
-        HGDIOBJ old = SelectObject(hdc, dib);
-        PatBlt(hdc, 0, 0, width, height, BLACKNESS);
-        DrawIconEx(hdc, 0, 0, cursor_copy, width, height, 0, nullptr, DI_NORMAL);
-        SelectObject(hdc, old);
-
-        std::vector<uint8_t> pixel_data(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
-        std::memcpy(pixel_data.data(), bits, pixel_data.size());
-
-        // Build alpha from mask to ensure visibility for monochrome cursors (e.g., Excel/Word).
-        // If hbmMask exists, extract its top-half (AND mask) and use it to set per-pixel alpha.
-        if (icon_info.hbmMask) {
-            // hbmMask for color icons has height == icon height; for monochrome it is double-height.
-            BITMAP mask_bmp{};
-            GetObject(icon_info.hbmMask, sizeof(mask_bmp), &mask_bmp);
-            int total_mask_height = mask_bmp.bmHeight;
-            int expected_mask_height = height; // AND mask height we need
-            bool has_xor_mask = total_mask_height >= (expected_mask_height * 2);
-
-            // Prepare 1bpp DIB for the mask, top-down for easier addressing
-            BITMAPINFO bmi_mask{};
-            bmi_mask.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            bmi_mask.bmiHeader.biWidth = width;
-            bmi_mask.bmiHeader.biHeight = -total_mask_height; // top-down
-            bmi_mask.bmiHeader.biPlanes = 1;
-            bmi_mask.bmiHeader.biBitCount = 1;
-            bmi_mask.bmiHeader.biCompression = BI_RGB;
-
-            int mask_stride = ((width + 31) / 32) * 4; // bytes per row for 1bpp
-            std::vector<uint8_t> mask_bits(static_cast<size_t>(mask_stride) * static_cast<size_t>(total_mask_height));
-            GetDIBits(hdc, icon_info.hbmMask, 0, static_cast<UINT>(total_mask_height), mask_bits.data(), &bmi_mask, DIB_RGB_COLORS);
-
-            // Top half rows 0..(expected_mask_height-1)
-            for (int y = 0; y < height && y < expected_mask_height; ++y) {
-                const uint8_t* row = mask_bits.data() + static_cast<size_t>(y) * static_cast<size_t>(mask_stride);
-                const uint8_t* xor_row = has_xor_mask
-                    ? mask_bits.data() + static_cast<size_t>(y + expected_mask_height) * static_cast<size_t>(mask_stride)
-                    : nullptr;
-                for (int x = 0; x < width; ++x) {
-                    int byte_index = x / 8;
-                    int bit_index = 7 - (x % 8);
-                    bool mask_on = (row[byte_index] & (1 << bit_index)) != 0; // 1 means background
-                    bool xor_on = xor_row ? ((xor_row[byte_index] & (1 << bit_index)) != 0) : false;
-                    size_t p = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
-                    // Pixels are transparent only when both AND mask keeps the background and XOR mask adds nothing.
-                    bool transparent = mask_on && !xor_on;
-                    pixel_data[p + 3] = transparent ? 0 : 255;
-                }
-            }
-        } else {
-            // No mask: ensure non-zero alpha for any non-black pixel
-            for (int y = 0; y < height; ++y) {
-                for (int x = 0; x < width; ++x) {
-                    size_t p = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4;
-                    uint8_t b = pixel_data[p + 0];
-                    uint8_t g = pixel_data[p + 1];
-                    uint8_t r = pixel_data[p + 2];
-                    pixel_data[p + 3] = (r | g | b) ? 255 : 0;
-                }
-            }
-        }
-
-        DeleteObject(dib);
-        DeleteDC(hdc);
-
-        if (icon_info.hbmColor) {
-            DeleteObject(icon_info.hbmColor);
-        }
-        if (icon_info.hbmMask) {
-            DeleteObject(icon_info.hbmMask);
-        }
-        DestroyIcon(cursor_copy);
-
-        D3D11_TEXTURE2D_DESC tex_desc{};
-        tex_desc.Width = static_cast<UINT>(width);
-        tex_desc.Height = static_cast<UINT>(height);
-        tex_desc.MipLevels = 1;
-        tex_desc.ArraySize = 1;
-        tex_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        tex_desc.SampleDesc.Count = 1;
-        tex_desc.Usage = D3D11_USAGE_IMMUTABLE;
-        tex_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-        D3D11_SUBRESOURCE_DATA subresource{};
-        subresource.pSysMem = pixel_data.data();
-        subresource.SysMemPitch = static_cast<UINT>(width * 4);
-
-        cursor_texture_.Reset();
-        cursor_srv_.Reset();
-
-        if (FAILED(device_->CreateTexture2D(&tex_desc, &subresource, &cursor_texture_))) {
-            cursor_visible_ = false;
-            last_cursor_ = nullptr;
-            return false;
-        }
-
-        if (FAILED(device_->CreateShaderResourceView(cursor_texture_.Get(), nullptr, &cursor_srv_))) {
-            cursor_texture_.Reset();
-            cursor_visible_ = false;
-            last_cursor_ = nullptr;
-            return false;
-        }
-
-        cursor_size_.cx = width;
-        cursor_size_.cy = height;
-        cursor_hotspot_.x = static_cast<LONG>(icon_info.xHotspot);
-        cursor_hotspot_.y = static_cast<LONG>(icon_info.yHotspot);
-        last_cursor_ = cursor_info.hCursor;
     }
 
-    return cursor_visible_ && cursor_srv_;
+    const PointerLayers* layers = nullptr;
+    PointerSource source = PointerSource::None;
+    uint64_t serial = 0;
+    if (use_captured) {
+        layers = &captured.layers;
+        source = PointerSource::Capture;
+        serial = captured.serial;
+    } else {
+        if (gdi_cursor_ != cursor_info.hCursor || (!gdi_valid_ && now >= gdi_retry_tick_)) {
+            gdi_cursor_ = cursor_info.hCursor;
+            PointerLayers fresh;
+            gdi_valid_ = ReadPointerWithGdi(cursor_info.hCursor, fresh);
+            if (gdi_valid_) {
+                gdi_layers_ = std::move(fresh);
+                ++gdi_serial_;
+            } else {
+                gdi_retry_tick_ = now + kPointerGdiRetryMs;
+            }
+        }
+        if (gdi_valid_) {
+            layers = &gdi_layers_;
+            source = PointerSource::Gdi;
+            serial = gdi_serial_;
+        } else if (have_captured) {
+            // Прочитать указатель не удалось: устаревшая форма лучше, чем никакой.
+            layers = &captured.layers;
+            source = PointerSource::Capture;
+            serial = captured.serial;
+        }
+    }
+    if (!layers) {
+        return false;
+    }
+
+    // Переворачивать цвет под указателем можно, только когда точно известно, что на самой
+    // картинке указателя нет. Иначе второй переворот поверх первого вернул бы исходный цвет,
+    // и указатель исчез бы. В сомнительном случае такие точки рисуются чёрными с белой каймой.
+    const bool flatten = layers->HasInvert() && !captured.drawn_by_system;
+
+    if (source != pointer_texture_source_ || serial != pointer_texture_serial_ ||
+        flatten != pointer_texture_flat_ || !pointer_color_srv_) {
+        if (!BuildPointerTextures(*layers, flatten)) {
+            pointer_texture_source_ = PointerSource::None;
+            return false;
+        }
+        pointer_texture_source_ = source;
+        pointer_texture_serial_ = serial;
+        pointer_texture_flat_ = flatten;
+    }
+    return true;
 }
 
-void MagnifierWindow::DrawCursor(const ViewState& state) {
-    if (!cursor_visible_ || !cursor_srv_ || !pointer_vertex_buffer_) {
+bool MagnifierWindow::BuildPointerTextures(const PointerLayers& layers, bool flatten) {
+    pointer_color_srv_.Reset();
+    pointer_invert_srv_.Reset();
+    if (!device_ || layers.Empty()) {
+        return false;
+    }
+
+    if (flatten && layers.HasInvert()) {
+        // У получившегося изображения переворачивающих точек уже нет.
+        const PointerLayers flat = FlattenInvert(layers);
+        return BuildPointerTextures(flat, false);
+    }
+
+    const size_t count = static_cast<size_t>(layers.width) * static_cast<size_t>(layers.height);
+    if (layers.color.size() != count || (layers.HasInvert() && layers.invert.size() != count)) {
+        return false;
+    }
+
+    if (!CreatePixelTexture(layers.color.data(), layers.width, layers.height, pointer_color_srv_)) {
+        return false;
+    }
+    if (layers.HasInvert() &&
+        !CreatePixelTexture(layers.invert.data(), layers.width, layers.height, pointer_invert_srv_)) {
+        pointer_color_srv_.Reset();
+        return false;
+    }
+
+    pointer_size_.cx = layers.width;
+    pointer_size_.cy = layers.height;
+    pointer_hotspot_.x = layers.hotspot_x;
+    pointer_hotspot_.y = layers.hotspot_y;
+    return true;
+}
+
+bool MagnifierWindow::CreatePixelTexture(const uint32_t* pixels, int width, int height,
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>& srv) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_IMMUTABLE;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    D3D11_SUBRESOURCE_DATA data{};
+    data.pSysMem = pixels;
+    data.SysMemPitch = static_cast<UINT>(width) * 4u;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(device_->CreateTexture2D(&desc, &data, &texture))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+    if (FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, &view))) {
+        return false;
+    }
+    srv = view;
+    return true;
+}
+
+void MagnifierWindow::DrawPointer(const ViewState& state) {
+    if (!pointer_color_srv_ || !pointer_vertex_buffer_ || pointer_size_.cx <= 0 || pointer_size_.cy <= 0) {
         return;
     }
 
-    float view_width = static_cast<float>(state.source_region.right - state.source_region.left);
-    float view_height = static_cast<float>(state.source_region.bottom - state.source_region.top);
+    const float view_width = static_cast<float>(state.source_region.right - state.source_region.left);
+    const float view_height = static_cast<float>(state.source_region.bottom - state.source_region.top);
     if (view_width <= 0.0f || view_height <= 0.0f) {
         return;
     }
 
-    float cursor_center_x = state.cursor_x;
-    float cursor_center_y = state.cursor_y;
-    if (cursor_center_x < static_cast<float>(state.source_region.left) ||
-        cursor_center_x > static_cast<float>(state.source_region.right) ||
-        cursor_center_y < static_cast<float>(state.source_region.top) ||
-        cursor_center_y > static_cast<float>(state.source_region.bottom)) {
+    // Во сколько раз показанная часть рабочего экрана увеличена на экране лупы. Указатель
+    // рисуется в том же увеличении, что и картинка под ним: никаких размеров «в точках» здесь
+    // нет, поэтому он выглядит одинаково на экранах любого разрешения, хоть 4K, хоть 8K.
+    const float scale_x = static_cast<float>(window_size_.cx) / view_width;
+    const float scale_y = static_cast<float>(window_size_.cy) / view_height;
+    const float pointer_scale_x = scale_x * pointer_scale_;
+    const float pointer_scale_y = scale_y * pointer_scale_;
+
+    // Точка экрана лупы, на которую указывает указатель. Дополнительное увеличение
+    // (pointer_scale_) растягивает изображение вокруг неё, так что она остаётся на месте.
+    const float anchor_x = (state.cursor_x - static_cast<float>(state.source_region.left)) * scale_x;
+    const float anchor_y = (state.cursor_y - static_cast<float>(state.source_region.top)) * scale_y;
+
+    const float left_px = anchor_x - static_cast<float>(pointer_hotspot_.x) * pointer_scale_x;
+    const float top_px = anchor_y - static_cast<float>(pointer_hotspot_.y) * pointer_scale_y;
+    const float right_px = left_px + static_cast<float>(pointer_size_.cx) * pointer_scale_x;
+    const float bottom_px = top_px + static_cast<float>(pointer_size_.cy) * pointer_scale_y;
+
+    // Указатель целиком за краем показанной части экрана.
+    if (right_px <= 0.0f || bottom_px <= 0.0f ||
+        left_px >= static_cast<float>(window_size_.cx) ||
+        top_px >= static_cast<float>(window_size_.cy)) {
         return;
     }
 
-    float cursor_left = cursor_center_x - static_cast<float>(state.source_region.left) - static_cast<float>(cursor_hotspot_.x);
-    float cursor_top = cursor_center_y - static_cast<float>(state.source_region.top) - static_cast<float>(cursor_hotspot_.y);
-
-    float scale_x = static_cast<float>(window_size_.cx) / view_width;
-    float scale_y = static_cast<float>(window_size_.cy) / view_height;
-
-    float left_px = cursor_left * scale_x;
-    float top_px = cursor_top * scale_y;
-    float right_px = left_px + static_cast<float>(cursor_size_.cx) * scale_x;
-    float bottom_px = top_px + static_cast<float>(cursor_size_.cy) * scale_y;
-
-    if (right_px < 0.0f || bottom_px < 0.0f ||
-        left_px > static_cast<float>(window_size_.cx) ||
-        top_px > static_cast<float>(window_size_.cy)) {
-        return;
+    if (pointer_invert_srv_) {
+        DrawTexturedQuad(pointer_invert_srv_.Get(), invert_blend_state_.Get(), left_px, top_px, right_px, bottom_px);
     }
-
-    DrawTexturedQuad(cursor_srv_.Get(), left_px, top_px, right_px, bottom_px);
+    DrawTexturedQuad(pointer_color_srv_.Get(), blend_state_.Get(), left_px, top_px, right_px, bottom_px);
 }
+
 void MagnifierWindow::DrawLayoutOverlay() {
     bool layout_drawn = false;
 
@@ -750,7 +831,7 @@ void MagnifierWindow::DrawLayoutOverlay() {
             float top_px = std::max(0.0f, bottom_px - static_cast<float>(overlay_size_.cy));
 
             if (right_px > left_px && bottom_px > top_px) {
-                DrawTexturedQuad(overlay_srv_.Get(), left_px, top_px, right_px, bottom_px);
+                DrawTexturedQuad(overlay_srv_.Get(), blend_state_.Get(), left_px, top_px, right_px, bottom_px);
                 layout_drawn = true;
             }
         }
@@ -784,11 +865,12 @@ void MagnifierWindow::DrawStatusOverlay() {
         return;
     }
 
-    DrawTexturedQuad(status_overlay_srv_.Get(), left_px, top_px, right_px, bottom_px);
+    DrawTexturedQuad(status_overlay_srv_.Get(), blend_state_.Get(), left_px, top_px, right_px, bottom_px);
 }
 
-void MagnifierWindow::DrawTexturedQuad(ID3D11ShaderResourceView* srv, float left_px, float top_px, float right_px, float bottom_px) {
-    if (!srv || !pointer_vertex_buffer_ || !context_ || !vertex_buffer_) {
+void MagnifierWindow::DrawTexturedQuad(ID3D11ShaderResourceView* srv, ID3D11BlendState* blend,
+    float left_px, float top_px, float right_px, float bottom_px) {
+    if (!srv || !blend || !pointer_vertex_buffer_ || !context_ || !vertex_buffer_) {
         return;
     }
 
@@ -848,7 +930,7 @@ void MagnifierWindow::DrawTexturedQuad(ID3D11ShaderResourceView* srv, float left
     context_->UpdateSubresource(constant_buffer_.Get(), 0, nullptr, &constants, 0, 0);
     ID3D11ShaderResourceView* srv_ptr = srv;
     context_->PSSetShaderResources(0, 1, &srv_ptr);
-    context_->OMSetBlendState(blend_state_.Get(), nullptr, 0xFFFFFFFF);
+    context_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
 
     context_->DrawIndexed(6, 0, 0);
 
@@ -924,41 +1006,71 @@ bool MagnifierWindow::CreateOverlayTexture(const std::wstring& text, const SIZE&
         lines.emplace_back(text);
     }
 
-    int best_height = size;
-    for (int candidate = size; candidate >= 12; candidate -= 2) {
-        HFONT test_font = CreateFontW(-candidate, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+    // Подбираем самый крупный шрифт, с которым текст помещается в плашку. Размеры перебираются
+    // с шагом 2, начиная от стороны плашки, но не подряд: на экранах 4K и 8K плашка большая,
+    // и перебор сотен размеров давал бы заметную задержку. Сначала примеряем один небольшой
+    // размер, по нему вычисляем ожидаемый и уточняем его на шаг-другой в нужную сторону.
+    int measured_width = 0;
+    int measured_height = 0;
+    auto fits = [&](int font_height) -> bool {
+        measured_width = 0;
+        measured_height = 0;
+        HFONT test_font = CreateFontW(-font_height, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_OUTLINE_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             VARIABLE_PITCH, L"Segoe UI");
         if (!test_font) {
-            continue;
+            return false;
         }
         HGDIOBJ old_font = SelectObject(hdc, test_font);
         TEXTMETRICW metrics{};
-        if (!GetTextMetricsW(hdc, &metrics)) {
-            SelectObject(hdc, old_font);
-            DeleteObject(test_font);
-            continue;
-        }
-        int line_height = metrics.tmHeight;
-        int total_height = line_height * static_cast<int>(lines.size());
-        int max_width = 0;
-        for (const auto& line : lines) {
-            SIZE extent{};
-            if (!line.empty()) {
-                GetTextExtentPoint32W(hdc, line.c_str(), static_cast<int>(line.size()), &extent);
-            } else {
-                extent.cx = 0;
-                extent.cy = line_height;
+        bool ok = false;
+        if (GetTextMetricsW(hdc, &metrics)) {
+            int max_width = 0;
+            for (const auto& line : lines) {
+                SIZE extent{};
+                if (!line.empty()) {
+                    GetTextExtentPoint32W(hdc, line.c_str(), static_cast<int>(line.size()), &extent);
+                }
+                if (extent.cx > max_width) {
+                    max_width = extent.cx;
+                }
             }
-            if (extent.cx > max_width) {
-                max_width = extent.cx;
-            }
+            measured_width = max_width;
+            measured_height = metrics.tmHeight * static_cast<int>(lines.size());
+            ok = measured_width <= size && measured_height <= size;
         }
         SelectObject(hdc, old_font);
         DeleteObject(test_font);
-        if (max_width <= size && total_height <= size) {
-            best_height = candidate;
-            break;
+        return ok;
+    };
+
+    // Самый мелкий из перебираемых размеров (той же чётности, что и сторона плашки).
+    const int smallest = size > kBadgeMinFont ? kBadgeMinFont + ((size - kBadgeMinFont) & 1) : size;
+    int candidate = size;
+    const int probe = std::clamp(size / 4, kBadgeMinFont, 100);
+    fits(probe);
+    if (measured_width > 0 && measured_height > 0) {
+        const double fit = std::min(static_cast<double>(size) / measured_width,
+            static_cast<double>(size) / measured_height);
+        const int estimate = static_cast<int>(probe * fit);
+        if (estimate < size) {
+            candidate = size - 2 * ((size - estimate + 1) / 2);
+        }
+    }
+    candidate = std::clamp(candidate, smallest, size);
+
+    int best_height = smallest;
+    if (fits(candidate)) {
+        while (candidate + 2 <= size && fits(candidate + 2)) {
+            candidate += 2;
+        }
+        best_height = candidate;
+    } else {
+        for (candidate -= 2; candidate >= smallest; candidate -= 2) {
+            if (fits(candidate)) {
+                best_height = candidate;
+                break;
+            }
         }
     }
 
@@ -1029,6 +1141,14 @@ bool MagnifierWindow::CreateOverlayTexture(const std::wstring& text, const SIZE&
     return true;
 }
 
+// Сторона плашки в точках экрана лупы. Плашка занимает одну и ту же долю экрана при любом
+// его разрешении: 400 точек на экране высотой 1080, 800 на 4K, 1600 на 8K.
+int MagnifierWindow::BadgeSide() const {
+    const long shorter = std::min(window_size_.cx, window_size_.cy);
+    const long scaled = std::lround(static_cast<double>(shorter) * kBadgeBaseSide / kBadgeBaseScreen);
+    return static_cast<int>(std::clamp<long>(scaled, kBadgeBaseSide, kBadgeMaxSide));
+}
+
 void MagnifierWindow::ShowLayoutOverlay(const std::wstring& text, ULONGLONG duration_ms) {
     overlay_dirty_ = true;
     if (text.empty() || duration_ms == 0) {
@@ -1038,6 +1158,9 @@ void MagnifierWindow::ShowLayoutOverlay(const std::wstring& text, ULONGLONG dura
         return;
     }
 
+    const int side = BadgeSide();
+    overlay_size_.cx = side;
+    overlay_size_.cy = side;
     if (!CreateOverlayTexture(text, overlay_size_, overlay_texture_, overlay_srv_)) {
         overlay_srv_.Reset();
         overlay_texture_.Reset();
@@ -1056,6 +1179,9 @@ void MagnifierWindow::SetStatusBadge(const std::wstring& text, ULONGLONG duratio
         return;
     }
 
+    const int side = BadgeSide();
+    status_overlay_size_.cx = side;
+    status_overlay_size_.cy = side;
     if (!CreateOverlayTexture(text, status_overlay_size_, status_overlay_texture_, status_overlay_srv_)) {
         status_overlay_srv_.Reset();
         status_overlay_texture_.Reset();

@@ -58,6 +58,11 @@ private:
     void Update();
     void RenderFrame(ULONGLONG now);
     bool RecoverCapture(ULONGLONG now);
+    // Очередная попытка возобновить захват экрана не удалась.
+    void CaptureAttemptFailed(ULONGLONG now);
+    void ReportPointerSource();
+    void CheckEndKeyReleased(ULONGLONG now);
+    void RetryTrayIcon(ULONGLONG now);
     void UpdateViewState();
     void ApplyCursorBlocking();
     void ReleaseCursorBlocking();
@@ -136,6 +141,8 @@ private:
     HMENU tray_menu_{};
     bool tray_menu_open_{false};
     ULONGLONG tray_menu_closed_tick_{0};
+    ULONGLONG next_tray_attempt_tick_{0};
+    ULONGLONG tray_retry_delay_ms_{0};
     bool settings_open_{false};
 
     // magnifier_enabled_ — чего хочет пользователь (Ctrl+Alt+M, меню значка).
@@ -150,6 +157,9 @@ private:
     // Программу запустила её же прежняя копия (плановый перезапуск): стартуем незаметно
     // и с того же места на экране.
     bool quiet_start_{false};
+    // То же, но не сбрасывается после запуска: такая копия не повторяет в журнале то, что уже
+    // записала прежняя.
+    bool launched_quietly_{false};
     std::optional<FloatPoint> restore_center_;
 
     // Выбранные мониторы хранятся копиями: список мониторов может поменяться в любой момент.
@@ -159,12 +169,17 @@ private:
     ULONGLONG display_change_tick_{0};
     bool suspended_{false};
     ULONGLONG suspend_tick_{0};
+    ULONGLONG last_resume_tick_{0};
     ULONGLONG desktop_check_tick_{0};
     bool desktop_accessible_{true};
 
     ULONGLONG capture_retry_tick_{0};
     int capture_failures_{0};
     bool capture_waits_for_screen_{false};
+    // Захват возобновлён, но ни одного кадра ещё не дал: удалось ли возобновление, неизвестно.
+    bool capture_unconfirmed_{false};
+    // Сколько раз подряд пришлось собирать лупу заново из-за захвата, так и не дождавшись кадра.
+    int capture_restart_streak_{0};
 
     ViewState view_state_{};
     ViewState presented_view_{};
@@ -174,6 +189,9 @@ private:
     RECT focus_rect_{};
 
     float zoom_{2.0f};
+    float pointer_scale_{1.0f};
+    PointerSource reported_pointer_source_{PointerSource::None};
+    int pointer_reports_{0};
     TrackingMode tracking_mode_{};
     ULONGLONG last_caret_tick_{0};
     ULONGLONG last_caret_target_tick_{0};
@@ -227,6 +245,7 @@ private:
     FloatRect messenger_zone_source_{};
     POINT messenger_anchor_{};
     bool end_key_down_{false};
+    int end_release_checks_{0};
     bool end_alignment_active_{false};
     ULONGLONG end_press_tick_{0};
     ULONGLONG end_ignore_inputs_until_{0};

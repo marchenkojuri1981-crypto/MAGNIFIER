@@ -5,10 +5,14 @@
 
 #include <dxgi1_6.h>
 #include <d3d11_1.h>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 constexpr UINT kFrameTimeoutMs = 16;
+// Больше этого форма указателя не бывает: это картинка со стороной kPointerMaxSide.
+constexpr UINT kMaxPointerShapeBytes = static_cast<UINT>(kPointerMaxSide) * static_cast<UINT>(kPointerMaxSide) * 4u;
 }
 
 CaptureEngine::CaptureEngine() = default;
@@ -48,6 +52,10 @@ void CaptureEngine::Shutdown() {
     device_.Reset();
     source_monitor_.reset();
     needs_reinitialize_ = false;
+
+    // Рабочий экран может смениться: прежняя форма указателя к новому не относится.
+    // Счётчик номеров при этом не сбрасывается, чтобы номера никогда не повторялись.
+    pointer_ = CapturedPointer{};
 }
 
 std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
@@ -76,6 +84,7 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
         current_frame_.Reset();
         needs_reinitialize_ = true;
         duplication_.Reset();
+        pointer_.drawn_by_system = false;
         return std::nullopt;
     }
     if (FAILED(hr)) {
@@ -86,8 +95,12 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
         frame_acquired_ = false;
         current_frame_.Reset();
         needs_reinitialize_ = true;
+        pointer_.drawn_by_system = false;
         return std::nullopt;
     }
+
+    // Форму указателя можно забрать только сейчас, пока кадр не отпущен.
+    UpdatePointer(info);
 
     hr = resource.As(&current_frame_);
     if (FAILED(hr)) {
@@ -143,6 +156,9 @@ bool CaptureEngine::Reinitialize() {
     has_frame_ = false;
     frame_acquired_ = false;
     current_frame_.Reset();
+    // Последнюю известную форму указателя оставляем: новый захват может её не повторить.
+    // А вот кто рисует указатель, после перерыва неизвестно, пока Windows не сообщит заново.
+    pointer_.drawn_by_system = false;
 
     if (!CreateDuplication(*source_monitor_)) {
         needs_reinitialize_ = true;
@@ -151,6 +167,52 @@ bool CaptureEngine::Reinitialize() {
 
     needs_reinitialize_ = false;
     return true;
+}
+
+void CaptureEngine::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
+    // Ненулевое время означает, что с прошлого кадра Windows что-то сообщила об указателе.
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+        pointer_.drawn_by_system = info.PointerPosition.Visible != FALSE;
+    }
+
+    // Форма приходит только тогда, когда она изменилась.
+    if (info.PointerShapeBufferSize == 0) {
+        return;
+    }
+    if (info.PointerShapeBufferSize > kMaxPointerShapeBytes) {
+        Logger::Error(L"Форма указателя от Windows слишком велика: " +
+            std::to_wstring(info.PointerShapeBufferSize) + L" байт");
+        return;
+    }
+
+    pointer_shape_buffer_.resize(info.PointerShapeBufferSize);
+    UINT required = 0;
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO shape{};
+    const HRESULT hr = duplication_->GetFramePointerShape(info.PointerShapeBufferSize,
+        pointer_shape_buffer_.data(), &required, &shape);
+    if (FAILED(hr)) {
+        Logger::Failure(L"GetFramePointerShape: не удалось получить форму указателя", hr);
+        return;
+    }
+
+    PointerLayers layers;
+    if (!PointerLayersFromShape(static_cast<int>(shape.Type), static_cast<int>(shape.Width),
+            static_cast<int>(shape.Height), static_cast<int>(shape.Pitch),
+            pointer_shape_buffer_.data(), pointer_shape_buffer_.size(),
+            static_cast<int>(shape.HotSpot.x), static_cast<int>(shape.HotSpot.y), layers)) {
+        Logger::Error(L"Форма указателя от Windows не разобрана (вид " + std::to_wstring(shape.Type) + L", " +
+            std::to_wstring(shape.Width) + L"x" + std::to_wstring(shape.Height) + L")");
+        return;
+    }
+
+    pointer_.layers = std::move(layers);
+    pointer_.serial = ++pointer_serial_counter_;
+
+    // Запоминаем, какому указателю принадлежит форма. Если позже в системе окажется другой
+    // указатель, а новой формы так и не придёт, окно лупы поймёт, что эта форма устарела.
+    CURSORINFO cursor_info{};
+    cursor_info.cbSize = sizeof(cursor_info);
+    pointer_.cursor = GetCursorInfo(&cursor_info) ? cursor_info.hCursor : nullptr;
 }
 
 bool CaptureEngine::EnsureDevice() {
@@ -208,7 +270,9 @@ bool CaptureEngine::CreateDuplication(const MonitorInfo& source) {
     UINT index = 0;
     while (true) {
         Microsoft::WRL::ComPtr<IDXGIOutput> output;
-        if (adapter->EnumOutputs(index++, &output) == DXGI_ERROR_NOT_FOUND) {
+        // Список кончился (DXGI_ERROR_NOT_FOUND) либо видеокарта сейчас не отвечает
+        // (перезапуск драйвера, отключение монитора): в обоих случаях выхода больше нет.
+        if (FAILED(adapter->EnumOutputs(index++, &output)) || !output) {
             break;
         }
 

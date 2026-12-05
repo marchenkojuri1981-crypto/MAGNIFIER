@@ -14,6 +14,8 @@ public:
     ~TrayIcon();
 
     bool Create(HWND hwnd);
+    // Значок сейчас есть в области уведомлений.
+    bool Created() const { return created_; }
     // После перезапуска Проводника значок пропадает — его нужно добавить заново.
     bool Recreate();
     void Destroy();

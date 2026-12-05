@@ -18,6 +18,8 @@ add_executable(ElectronicMagnifier WIN32
     src/monitor_manager.cpp
     src/capture_engine.cpp
     src/magnifier_window.cpp
+    src/pointer_layers.cpp
+    src/system_pointer.cpp
     src/tracking_manager.cpp
     src/input_manager.cpp
     src/hotkey_manager.cpp
@@ -81,4 +83,51 @@ if (MSVC)
     target_compile_options(StopMagnifier PRIVATE /utf-8)
 else()
     target_link_options(StopMagnifier PRIVATE -static)
+endif()
+
+# Проверочные программы. PointerLayersTest от Windows не зависит (разбор форм указателя),
+# PointerWindowsTest проверяет чтение указателя через GDI и отрисовку через Direct3D.
+option(EM_BUILD_TESTS "Build the self-check programs" ON)
+
+if (EM_BUILD_TESTS)
+    add_executable(PointerLayersTest
+        tests/pointer_layers_test.cpp
+        src/pointer_layers.cpp
+    )
+
+    add_executable(PointerWindowsTest
+        tests/pointer_windows_test.cpp
+        src/pointer_layers.cpp
+        src/system_pointer.cpp
+        src/magnifier_window.cpp
+        src/capture_engine.cpp
+        src/monitor_manager.cpp
+        src/logger.cpp
+    )
+
+    target_link_libraries(PointerWindowsTest PRIVATE
+        d3d11
+        dxgi
+        dxguid
+        d3dcompiler
+        shcore
+        user32
+        gdi32
+        shell32
+        ole32
+        dwmapi
+    )
+
+    foreach(test_target PointerLayersTest PointerWindowsTest)
+        target_include_directories(${test_target} PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/resources
+        )
+        if (MSVC)
+            target_compile_options(${test_target} PRIVATE /W4 /permissive- /utf-8)
+        else()
+            target_compile_options(${test_target} PRIVATE -Wall -Wextra)
+            target_link_options(${test_target} PRIVATE -static)
+        endif()
+    endforeach()
 endif()

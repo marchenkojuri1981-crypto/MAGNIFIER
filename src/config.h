@@ -15,6 +15,8 @@ struct AppConfig {
     bool block_cursor{true};
     bool auto_launch{false};
     bool invert_colors{false};
+    // Во сколько раз указатель мыши на экране лупы крупнее, чем при простом увеличении картинки.
+    float pointer_scale{1.0f};
 };
 
 class Config {

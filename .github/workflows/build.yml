@@ -44,3 +44,18 @@ jobs:
           name: ElectronicMagnifier-${{ steps.collect.outputs.version }}
           path: dist/
           if-no-files-found: error
+
+      # Проверки идут после выгрузки: если они не сошлись, собранные файлы всё равно доступны,
+      # а запуск помечается как неудачный. Итоги видны заметками на странице запуска.
+      - name: Test pointer shapes
+        shell: pwsh
+        run: |
+          & build/Release/PointerLayersTest.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Test pointer reading and drawing
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          & build/Release/PointerWindowsTest.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }

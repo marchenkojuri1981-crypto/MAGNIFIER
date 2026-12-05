@@ -1,16 +1,34 @@
 #pragma once
 
 #include "monitor_manager.h"
+#include "pointer_layers.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <optional>
+#include <vector>
 
 struct CaptureFrame {
     ID3D11Texture2D* texture{};
     DXGI_OUTDUPL_FRAME_INFO info{};
+};
+
+// Указатель мыши, каким его показывает Windows на рабочем экране. На захваченной картинке
+// указателя обычно нет: Windows рисует его отдельно и отдельно же сообщает его форму.
+struct CapturedPointer {
+    // Изображение указателя. Пусто, пока Windows ни разу его не передала.
+    PointerLayers layers;
+    // Номер изображения: растёт с каждым новым. 0 — изображения ещё нет.
+    uint64_t serial{0};
+    // Какой указатель был установлен в системе в тот момент, когда пришло это изображение.
+    HCURSOR cursor{};
+    // true — Windows сейчас рисует указатель на рабочем экране отдельно от картинки, и на
+    // захваченных кадрах его нет. false — это неизвестно, либо указатель уже есть на самой
+    // картинке (так бывает, например, при включённом «следе указателя»), либо он на другом экране.
+    bool drawn_by_system{false};
 };
 
 class CaptureEngine {
@@ -38,9 +56,14 @@ public:
     const DXGI_OUTPUT_DESC& OutputDesc() const { return output_desc_; }
     const D3D11_TEXTURE2D_DESC& FrameDesc() const { return frame_desc_; }
 
+    // Форма указателя, которую Windows передала вместе с кадрами.
+    const CapturedPointer& Pointer() const { return pointer_; }
+
 private:
     bool EnsureDevice();
     bool CreateDuplication(const MonitorInfo& source);
+    // Забирает сведения об указателе из только что полученного кадра (пока кадр не отпущен).
+    void UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info);
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -54,4 +77,8 @@ private:
     D3D11_TEXTURE2D_DESC frame_desc_{};
     std::optional<MonitorInfo> source_monitor_;
     bool needs_reinitialize_{false};
+
+    CapturedPointer pointer_;
+    uint64_t pointer_serial_counter_{0};
+    std::vector<uint8_t> pointer_shape_buffer_;
 };

@@ -4,6 +4,7 @@
 
 #include <oleauto.h>
 #include <oleacc.h>
+#include <shellscalingapi.h>
 #include <uiautomation.h>
 #include <wrl/client.h>
 
@@ -43,6 +44,51 @@ constexpr ULONGLONG kAutomationRetryMs = 30000;
 constexpr ULONGLONG kWorkerStuckMs = 4000;
 constexpr ULONGLONG kWorkerRestartMinIntervalMs = 15000;
 constexpr DWORD kWorkerStopWaitMs = 300;
+
+// Место системной каретки на экране, в настоящих точках экрана.
+// info — ответ GetGUIThreadInfo(thread_id) с непустым hwndCaret.
+//
+// Положение каретки Windows сообщает в координатах окна, в котором она стоит. Трудность — в
+// окнах программ, которые не знают о масштабе экрана (125 %, 150 %, 200 % — обычное дело для
+// экранов 4K и 8K): Windows показывает такие окна растянутыми, а координаты внутри них считает
+// в их собственных, «нерастянутых» единицах. Лупа видит настоящие точки, поэтому расстояние от
+// угла окна до каретки нужно умножить на то, во сколько раз окно растянуто, — иначе вид
+// встаёт левее и выше каретки, и тем дальше, чем дальше она от угла окна.
+POINT SystemCaretScreenPoint(DWORD thread_id, const GUITHREADINFO& info) {
+    RECT caret = info.rcCaret;
+    double stretch = 1.0;
+
+    const DPI_AWARENESS awareness = GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(info.hwndCaret));
+    if (awareness == DPI_AWARENESS_UNAWARE || awareness == DPI_AWARENESS_SYSTEM_AWARE) {
+        // Спрашиваем каретку ещё раз, ненадолго встав на место такой же программы: тогда
+        // ответ заведомо в единицах самого окна, а не пересчитан системой под лупу.
+        const DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(
+            awareness == DPI_AWARENESS_UNAWARE ? DPI_AWARENESS_CONTEXT_UNAWARE : DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        if (previous) {
+            GUITHREADINFO raw{};
+            raw.cbSize = sizeof(raw);
+            const bool same_caret = GetGUIThreadInfo(thread_id, &raw) && raw.hwndCaret == info.hwndCaret;
+            SetThreadDpiAwarenessContext(previous);
+
+            const UINT window_dpi = GetDpiForWindow(info.hwndCaret);
+            UINT monitor_dpi_x = 0;
+            UINT monitor_dpi_y = 0;
+            const HMONITOR monitor = MonitorFromWindow(info.hwndCaret, MONITOR_DEFAULTTONEAREST);
+            if (same_caret && window_dpi != 0 && monitor &&
+                GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &monitor_dpi_x, &monitor_dpi_y) == S_OK &&
+                monitor_dpi_x != 0) {
+                caret = raw.rcCaret;
+                stretch = static_cast<double>(monitor_dpi_x) / static_cast<double>(window_dpi);
+            }
+        }
+    }
+
+    POINT point{0, 0};
+    ClientToScreen(info.hwndCaret, &point); // угол окна — в настоящих точках экрана
+    point.x += std::lround(caret.left * stretch);
+    point.y += std::lround(caret.top * stretch);
+    return point;
+}
 
 // Окно относится к программе, с которой пользователь сейчас работает?
 bool BelongsToForeground(HWND hwnd) {
@@ -278,9 +324,7 @@ public:
         info.cbSize = sizeof(info);
         const bool have_info = GetGUIThreadInfo(0, &info) != FALSE;
         if (have_info && info.hwndCaret) {
-            point.x = info.rcCaret.left;
-            point.y = info.rcCaret.top;
-            ClientToScreen(info.hwndCaret, &point);
+            point = SystemCaretScreenPoint(0, info);
             miss_window_ = nullptr;
             return true;
         }
@@ -659,11 +703,7 @@ bool TrackingManager::EmitSystemCaret(DWORD thread_id, bool foreground_only) {
         return true;
     }
 
-    POINT caret{};
-    caret.x = info.rcCaret.left;
-    caret.y = info.rcCaret.top;
-    ClientToScreen(info.hwndCaret, &caret);
-    EmitCaret(caret, false);
+    EmitCaret(SystemCaretScreenPoint(thread_id, info), false);
     return true;
 }
 

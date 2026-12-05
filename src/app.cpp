@@ -75,6 +75,18 @@ constexpr ULONGLONG kAppFlagsTtlMs = 1000;
 constexpr ULONGLONG kTrayMenuReopenGuardMs = 200;
 constexpr ULONGLONG kRestartHandoverMs = 15000;
 constexpr int kFirstFrameAttempts = 8;
+// Захват не возобновляется даже после полной пересборки лупы: паузы между пересборками растут
+// до этого предела.
+constexpr ULONGLONG kCaptureRestartMaxDelayMs = 30000;
+constexpr float kMinPointerScale = 0.5f;
+constexpr float kMaxPointerScale = 8.0f;
+constexpr int kPointerReportLimit = 6;
+constexpr int kEndReleaseChecks = 3;
+// О пробуждении Windows сообщает дважды подряд: второе оповещение пропускаем.
+constexpr ULONGLONG kResumeRepeatMs = 10000;
+// Значок в области уведомлений не создался: пробуем снова, всё реже.
+constexpr ULONGLONG kTrayRetryFirstMs = 3000;
+constexpr ULONGLONG kTrayRetryMaxMs = 300000;
 
 enum TrayCommand : UINT {
     kCmdToggleMagnifier = 40001,
@@ -210,10 +222,11 @@ std::vector<HWND> FindOtherInstanceWindows() {
     return windows;
 }
 
-void CloseOtherInstances() {
+// true — других копий лупы не осталось.
+bool CloseOtherInstances() {
     std::vector<HWND> others = FindOtherInstanceWindows();
     if (others.empty()) {
-        return;
+        return true;
     }
 
     for (HWND window : others) {
@@ -224,7 +237,7 @@ void CloseOtherInstances() {
     while (GetTickCount64() < deadline) {
         others = FindOtherInstanceWindows();
         if (others.empty()) {
-            return;
+            return true;
         }
         Sleep(30);
     }
@@ -238,12 +251,19 @@ void CloseOtherInstances() {
             continue;
         }
         if (HANDLE process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid)) {
-            TerminateProcess(process, 0);
-            WaitForSingleObject(process, 2000);
+            if (TerminateProcess(process, 0)) {
+                WaitForSingleObject(process, 2000);
+            }
             CloseHandle(process);
         }
     }
-    Logger::Error(L"Прежняя копия лупы не ответила на просьбу закрыться и была завершена принудительно");
+
+    if (FindOtherInstanceWindows().empty()) {
+        Logger::Error(L"Прежняя копия лупы не ответила на просьбу закрыться и была завершена принудительно");
+        return true;
+    }
+    Logger::Error(L"Прежнюю копию лупы закрыть не удалось: вероятно, она запущена от имени администратора");
+    return false;
 }
 
 const wchar_t* TrackingModeLabel(TrackingMode mode) {
@@ -323,6 +343,7 @@ void App::ParseCommandLine() {
         const std::wstring arg = argv[i];
         if (arg == kRestartSwitch) {
             quiet_start_ = true;
+            launched_quietly_ = true;
         } else if (arg.compare(0, center_prefix, kCenterSwitch) == 0) {
             const wchar_t* text_x = arg.c_str() + center_prefix;
             wchar_t* end = nullptr;
@@ -397,6 +418,11 @@ bool App::InitializeComponents() {
     tracking_mode_ = config_->Data().mode;
     cursor_block_enabled_ = config_->Data().block_cursor;
     invert_colors_ = config_->Data().invert_colors;
+    pointer_scale_ = config_->Data().pointer_scale;
+    if (!(pointer_scale_ > 0.0f)) {
+        pointer_scale_ = 1.0f; // ноль, отрицательное число или вовсе не число
+    }
+    pointer_scale_ = std::clamp(pointer_scale_, kMinPointerScale, kMaxPointerScale);
     last_caret_target_tick_ = 0;
     last_user_activity_tick_ = GetTickCount64();
     status_overlay_dirty_ = true;
@@ -418,7 +444,22 @@ bool App::InitializeComponents() {
         Logger::Error(L"Плановый перезапуск отменён: новая копия лупы не смогла начать работу, прежняя остаётся");
         return false;
     }
-    CloseOtherInstances();
+    if (!CloseOtherInstances()) {
+        // Двум копиям работать вместе нельзя: сочетания клавиш остались бы у прежней, а окна
+        // лупы спорили бы за экран. Уступаем прежней копии и говорим об этом пользователю.
+        const bool tell_user = !quiet_start_;
+        if (magnifier_active_) {
+            StopMagnifier();
+        }
+        if (tell_user) {
+            MessageBoxW(nullptr,
+                L"Лупа уже запущена, и закрыть прежнюю копию не удалось — вероятно, она запущена "
+                L"от имени администратора.\n\nЗакройте её сочетанием Ctrl+Alt+Z (или программой "
+                L"STOP-magnifier, запущенной от имени администратора) и запустите лупу снова.",
+                L"Electronic Magnifier", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        }
+        return false;
+    }
 
     tracking_->SetMode(tracking_mode_);
     tracking_->SetCaretCallback([this](const POINT& pt) {
@@ -525,9 +566,10 @@ bool App::InitializeComponents() {
     hotkeys_->RegisterDefaults(message_window_);
 
     if (!tray_->Create(message_window_)) {
-        // Так бывает при автозапуске, пока не загрузился Проводник: значок появится позже,
-        // по его сообщению TaskbarCreated.
+        // Так бывает при автозапуске, пока не загрузился Проводник: значок появится позже —
+        // по его сообщению TaskbarCreated или при одной из повторных попыток.
         Logger::Info(L"Значок в области уведомлений пока не создан: панель задач ещё не готова");
+        next_tray_attempt_tick_ = GetTickCount64() + kTrayRetryFirstMs;
     }
     tray_menu_ = CreatePopupMenu();
     if (tray_menu_) {
@@ -757,6 +799,7 @@ bool App::ConfigureForCurrentMonitors() {
     if (!magnifier_->Initialize(nullptr, capture_->Device(), capture_->Context())) {
         return false;
     }
+    magnifier_->SetPointerScale(pointer_scale_);
     // Окно показывается здесь же и без активации: фокус остаётся у программы пользователя.
     return magnifier_->AttachToMonitor(magnifier_monitor_);
 }
@@ -785,6 +828,7 @@ bool App::TryStartMagnifier(bool announce) {
     capture_failures_ = 0;
     capture_retry_tick_ = 0;
     capture_waits_for_screen_ = false;
+    capture_unconfirmed_ = false;
     has_presented_ = false;
     if (restore_center_) {
         current_center_x_ = restore_center_->x;
@@ -858,10 +902,12 @@ void App::Update() {
         tracking_->DispatchAsyncResults();
     }
     FlushDeferredWork(now);
+    RetryTrayIcon(now);
     ProcessDisplayChange(now);
     CheckHooksHealth(now);
     CheckInactivity(now);
     CheckKeyboardLayout();
+    CheckEndKeyReleased(now);
 
     if (!magnifier_enabled_) {
         return;
@@ -903,6 +949,14 @@ void App::RenderFrame(ULONGLONG now) {
     if (!capture_->NeedsReinitialize()) {
         frame = capture_->AcquireFrame();
         if (!frame.has_value() && capture_->NeedsReinitialize()) {
+            if (capture_unconfirmed_) {
+                // Захват только что возобновили, а он оборвался, не дав ни одного кадра. Это
+                // неудавшаяся попытка, а не новая потеря: следующая будет после паузы, и попытки
+                // считаются. Иначе захват пересоздавался бы на каждом такте, десятки раз
+                // в секунду, а картинка стояла бы.
+                CaptureAttemptFailed(now);
+                return;
+            }
             // Захват прервался только что: причину выясняем заново, а не по памяти.
             desktop_check_tick_ = 0;
             capture_retry_tick_ = 0;
@@ -915,6 +969,18 @@ void App::RenderFrame(ULONGLONG now) {
             return;
         }
         frame = capture_->AcquireFrame();
+        if (!frame.has_value() && capture_->NeedsReinitialize()) {
+            CaptureAttemptFailed(now);
+            return;
+        }
+    }
+    if (frame.has_value()) {
+        capture_restart_streak_ = 0;
+        if (capture_unconfirmed_) {
+            capture_unconfirmed_ = false;
+            capture_failures_ = 0;
+            Logger::Info(L"Захват экрана возобновлён");
+        }
     }
 
     UpdateViewState();
@@ -929,9 +995,60 @@ void App::RenderFrame(ULONGLONG now) {
         return;
     }
 
-    magnifier_->PresentFrame(frame.has_value() ? frame.value() : capture_->LastFrame(), view_state_);
+    if (!magnifier_->PresentFrame(frame.has_value() ? frame.value() : capture_->LastFrame(), view_state_,
+            capture_->Pointer())) {
+        return; // показать кадр не удалось: на следующем такте попробуем снова
+    }
     presented_view_ = view_state_;
     has_presented_ = true;
+    ReportPointerSource();
+}
+
+// Записывает в журнал, откуда лупа берёт изображение указателя мыши и каково оно. Это первое,
+// что нужно знать, если указатель на лупе выглядит не так, как на рабочем экране.
+void App::ReportPointerSource() {
+    if (launched_quietly_ || pointer_reports_ >= kPointerReportLimit) {
+        return;
+    }
+    const PointerSource source = magnifier_->CurrentPointerSource();
+    if (source == PointerSource::None || source == reported_pointer_source_) {
+        return;
+    }
+    reported_pointer_source_ = source;
+    ++pointer_reports_;
+    Logger::Info(std::wstring(L"Указатель мыши на лупе: ") +
+        (source == PointerSource::Capture
+            ? L"форма получена от Windows вместе с кадрами захвата экрана"
+            : L"форма прочитана запасным способом, через GDI") +
+        L" (" + magnifier_->PointerDescription() + L"); на рабочем экране Windows рисует его " +
+        (capture_->Pointer().drawn_by_system ? L"отдельно от картинки" : L"на самой картинке либо это пока неизвестно"));
+}
+
+void App::CaptureAttemptFailed(ULONGLONG now) {
+    capture_unconfirmed_ = false;
+    if (ScreenUnavailable(now)) {
+        // Экран закрыт (блокировка, запрос UAC, сон). Это не сбой: окно лупы не трогаем и ждём.
+        capture_waits_for_screen_ = true;
+        capture_failures_ = 0;
+        capture_retry_tick_ = now + kCaptureRetryUnavailableMs;
+        return;
+    }
+
+    capture_retry_tick_ = now + kCaptureRetryMs;
+    if (++capture_failures_ < kCaptureRetryLimit) {
+        return;
+    }
+
+    // Простое возобновление не помогает (отключили монитор, перезапустился видеодрайвер):
+    // убираем окно и собираем всё заново, начиная с выбора мониторов. Если и это раз за разом
+    // не даёт ни одного кадра, паузы растут: незачем дёргать экран и засорять журнал.
+    capture_failures_ = 0;
+    const ULONGLONG delay = std::min<ULONGLONG>(kQuickRetryMs << std::min(capture_restart_streak_, 7),
+        kCaptureRestartMaxDelayMs);
+    ++capture_restart_streak_;
+    StopMagnifier();
+    ReportStartFailure(L"Захват экрана прервался и пока не возобновляется.");
+    next_start_attempt_tick_ = now + delay;
 }
 
 bool App::RecoverCapture(ULONGLONG now) {
@@ -950,8 +1067,9 @@ bool App::RecoverCapture(ULONGLONG now) {
     }
 
     if (capture_->Reinitialize()) {
-        Logger::Info(L"Захват экрана возобновлён");
-        capture_failures_ = 0;
+        // Удалось ли возобновить захват на самом деле, покажет первый кадр. До него захват
+        // считается неподтверждённым, а счёт неудач не сбрасывается (см. RenderFrame).
+        capture_unconfirmed_ = true;
         capture_retry_tick_ = 0;
         capture_waits_for_screen_ = false;
         has_presented_ = false;
@@ -963,15 +1081,7 @@ bool App::RecoverCapture(ULONGLONG now) {
         return false;
     }
 
-    capture_retry_tick_ = now + kCaptureRetryMs;
-    if (++capture_failures_ >= kCaptureRetryLimit) {
-        // Простое возобновление не помогает (отключили монитор, перезапустился видеодрайвер):
-        // убираем окно и собираем всё заново, начиная с выбора мониторов.
-        capture_failures_ = 0;
-        StopMagnifier();
-        ReportStartFailure(L"Захват экрана прервался и пока не возобновляется.");
-        next_start_attempt_tick_ = now + kQuickRetryMs;
-    }
+    CaptureAttemptFailed(now);
     return false;
 }
 
@@ -1842,6 +1952,46 @@ void App::CheckHooksHealth(ULONGLONG now) {
         L"(так бывает и в норме: пока активно окно, запущенное от имени администратора)");
 }
 
+// Отпускание клавиши End могло до программы не дойти: Windows сняла перехват клавиатуры,
+// появился экран блокировки или запрос UAC. Тогда лупа считала бы клавишу зажатой и держала вид
+// прижатым к углу окна PuTTY, не слушаясь ни мыши, ни каретки, пока End не нажмут снова.
+// Поэтому состояние клавиши сверяется с самой Windows. Несколько проверок подряд нужны, чтобы
+// не спутать отпущенную клавишу с мгновением сразу после нажатия, когда Windows ещё не успела
+// отметить её нажатой.
+void App::CheckEndKeyReleased(ULONGLONG now) {
+    if (!end_key_down_ || KeyDown(VK_END)) {
+        end_release_checks_ = 0;
+        return;
+    }
+    if (++end_release_checks_ < kEndReleaseChecks) {
+        return;
+    }
+    end_release_checks_ = 0;
+    end_key_down_ = false;
+    end_alignment_active_ = false;
+    end_ignore_inputs_until_ = now + kEndIgnoreCursorMs;
+}
+
+// Значок в области уведомлений не создался при запуске (Проводник был занят или ещё не
+// загрузился). Пробуем снова, всё реже: каждая попытка — это обращение к Проводнику.
+void App::RetryTrayIcon(ULONGLONG now) {
+    if (!tray_ || tray_->Created() || now < next_tray_attempt_tick_) {
+        return;
+    }
+    tray_retry_delay_ms_ = tray_retry_delay_ms_ == 0
+        ? kTrayRetryFirstMs
+        : std::min<ULONGLONG>(tray_retry_delay_ms_ * 2, kTrayRetryMaxMs);
+    next_tray_attempt_tick_ = now + tray_retry_delay_ms_;
+    if (!FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        return; // панели задач сейчас нет вовсе
+    }
+    if (tray_->Create(message_window_)) {
+        tray_retry_delay_ms_ = 0;
+        Logger::Info(L"Значок в области уведомлений создан");
+        UpdateTray();
+    }
+}
+
 void App::FlushDeferredWork(ULONGLONG now) {
     if (zoom_feedback_pending_) {
         zoom_feedback_pending_ = false;
@@ -2377,11 +2527,15 @@ void App::OnSystemSuspend() {
 }
 
 void App::OnSystemResume() {
-    if (!suspended_) {
-        return; // о пробуждении Windows сообщает дважды
+    const ULONGLONG now = GetTickCount64();
+    // О пробуждении Windows сообщает дважды: второе оповещение пропускаем. По одному флагу
+    // suspended_ этого не понять: после долгого сна его раньше успевает сбросить
+    // ScreenUnavailable(), и тогда терялось бы и первое оповещение.
+    if (!suspended_ && last_resume_tick_ != 0 && Elapsed(now, last_resume_tick_) < kResumeRepeatMs) {
+        return;
     }
     suspended_ = false;
-    const ULONGLONG now = GetTickCount64();
+    last_resume_tick_ = now;
     last_user_activity_tick_ = now;
     desktop_check_tick_ = 0;
     capture_retry_tick_ = 0;

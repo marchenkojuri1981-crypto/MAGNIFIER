@@ -4,8 +4,8 @@
 // Version number: shown in the tray tooltip, written to the log and to the exe properties.
 // This file is also read by the resource compiler, so keep it plain ASCII.
 #define EM_VERSION_MAJOR 0
-#define EM_VERSION_MINOR 2
-#define EM_VERSION_TEXT "0.2"
+#define EM_VERSION_MINOR 3
+#define EM_VERSION_TEXT "0.3"
 
 #define EM_WIDEN_(text) L##text
 #define EM_WIDEN(text) EM_WIDEN_(text)

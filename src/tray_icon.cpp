@@ -26,6 +26,11 @@ bool TrayIcon::Create(HWND hwnd) {
     lstrcpynW(nid_.szTip, tooltip_.c_str(), ARRAYSIZE(nid_.szTip));
 
     created_ = Shell_NotifyIconW(NIM_ADD, &nid_) == TRUE;
+    if (!created_) {
+        // Занятый Проводник (например, сразу после входа в систему) может не успеть ответить,
+        // хотя значок на самом деле добавил. Тогда изменение значка проходит — значит, он есть.
+        created_ = Shell_NotifyIconW(NIM_MODIFY, &nid_) == TRUE;
+    }
     if (created_) {
         nid_.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid_);
@@ -55,7 +60,10 @@ void TrayIcon::ShowNotification(const std::wstring& title, const std::wstring& m
     if (!created_) {
         return;
     }
-    nid_.uFlags = NIF_INFO;
+    // Подсказку передаём заново вместе с сообщением: иначе в «версии 4» значок может
+    // остаться без неё.
+    nid_.uFlags = NIF_INFO | NIF_TIP | NIF_SHOWTIP;
+    lstrcpynW(nid_.szTip, tooltip_.c_str(), ARRAYSIZE(nid_.szTip));
     lstrcpynW(nid_.szInfoTitle, title.c_str(), ARRAYSIZE(nid_.szInfoTitle));
     lstrcpynW(nid_.szInfo, message.c_str(), ARRAYSIZE(nid_.szInfo));
     nid_.dwInfoFlags = NIIF_INFO;
