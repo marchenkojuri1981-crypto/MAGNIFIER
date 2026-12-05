@@ -344,6 +344,48 @@ HCURSOR MakeMaskedCursor(int hot_x, int hot_y) {
     return cursor;
 }
 
+void PumpMessages() {
+    MSG message{};
+    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+}
+
+// Передвигает указатель так, как это делает настоящая мышь. На машине без мыши (сборочный
+// сервер) Windows не показывает указатель вовсе, пока не получит хотя бы одно такое движение.
+void MoveMouse(int x, int y) {
+    const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int width = std::max(2, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int height = std::max(2, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    INPUT input{};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = static_cast<LONG>((static_cast<long long>(x - left) * 65535) / (width - 1));
+    input.mi.dy = static_cast<LONG>((static_cast<long long>(y - top) * 65535) / (height - 1));
+    input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    SendInput(1, &input, sizeof(input));
+}
+
+bool PointerShown() {
+    CURSORINFO info{};
+    info.cbSize = sizeof(info);
+    return GetCursorInfo(&info) && (info.flags & CURSOR_SHOWING) && info.hCursor;
+}
+
+// Добивается, чтобы система показывала указатель: без этого часть проверок невозможна.
+bool WakePointer() {
+    POINT position{};
+    GetCursorPos(&position);
+    for (int attempt = 0; attempt < 20 && !PointerShown(); ++attempt) {
+        MoveMouse(position.x + (attempt % 2 ? 6 : -6), position.y + (attempt % 2 ? 3 : -3));
+        PumpMessages();
+        Sleep(50);
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
+    return PointerShown();
+}
+
 // ---------------------------------------------------------------------------------------------
 // 1. Чтение указателя через GDI
 // ---------------------------------------------------------------------------------------------
@@ -815,7 +857,8 @@ void TestRendering() {
     // 8. Выбор изображения настоящего указателя: форма от захвата экрана, пока она относится
     //    к текущему указателю; иначе короткое ожидание и запасной путь через GDI.
     SetWindowPos(window.hwnd(), nullptr, 0, 0, 1280, 720, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
-    // На машине, где мышью никто не двигал, указатель может быть ещё не задан вовсе.
+    // На машине, где мышью никто не двигал, указатель может быть ещё не показан вовсе.
+    WakePointer();
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     CURSORINFO cursor_info{};
     cursor_info.cbSize = sizeof(cursor_info);
@@ -853,12 +896,33 @@ void TestRendering() {
             other = LoadCursorW(nullptr, IDC_CROSS);
         }
         captured.cursor = other;
+        std::string selection_details;
+        // Что система говорит об указателе прямо сейчас: нужно, чтобы понять причину неудачи.
+        auto pointer_now = [&]() {
+            CURSORINFO now{};
+            now.cbSize = sizeof(now);
+            const bool got = GetCursorInfo(&now) != FALSE;
+            PointerLayers layers;
+            const bool readable = got && now.hCursor && ReadPointerWithGdi(now.hCursor, layers);
+            return std::string("pointer now: ") + (got ? "" : "no info, ") +
+                ((now.flags & CURSOR_SHOWING) ? "shown" : "hidden") +
+                (now.hCursor == cursor_info.hCursor ? ", same handle" : ", other handle") +
+                (readable ? ", readable " + Describe(layers) : ", not readable");
+        };
         CHECK(window.RenderToPixels(frame, state, captured, nullptr, pixels, size));
+        CHECK_MSG(window.CurrentPointerSource() == PointerSource::Capture, pointer_now());
         Sleep(400);
-        CHECK(window.NeedsRedraw());
+        CHECK_MSG(window.NeedsRedraw(), pointer_now());
         CHECK(window.RenderToPixels(frame, state, captured, nullptr, pixels, size));
-        CHECK(window.CurrentPointerSource() == PointerSource::Gdi);
+        // Дальше два исхода, и оба задуманы. Обычно указатель читается через GDI. Если же
+        // прочитать его нельзя (под Wine указатель чужой программы недоступен), лупа продолжает
+        // рисовать устаревшую форму: это лучше, чем остаться без указателя вовсе.
+        PointerLayers through_gdi;
+        const bool readable = ReadPointerWithGdi(cursor_info.hCursor, through_gdi);
+        CHECK_MSG(window.CurrentPointerSource() == (readable ? PointerSource::Gdi : PointerSource::Capture),
+            pointer_now());
         CHECK(!window.NeedsRedraw());
+        selection_details = readable ? "stale shape replaced through GDI" : "stale shape kept (GDI cannot read this pointer here)";
 
         // Пришла новая форма для текущего указателя.
         captured.serial = 8;
@@ -873,7 +937,7 @@ void TestRendering() {
             CHECK_MSG(NearColor(pixels[static_cast<size_t>(120) * 1280 + 120], 200, 100, 50, 2),
                 Hex(pixels[static_cast<size_t>(120) * 1280 + 120]));
         }
-        summary += " source selection ok";
+        summary += " source selection ok: " + selection_details;
     } else {
         summary += " source selection skipped: the system shows no pointer here";
     }
@@ -896,14 +960,6 @@ LRESULT CALLBACK CursorWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         return TRUE;
     }
     return DefWindowProcW(hwnd, message, wparam, lparam);
-}
-
-void PumpMessages() {
-    MSG message{};
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&message);
-        DispatchMessageW(&message);
-    }
 }
 
 void TestCapture() {
@@ -958,9 +1014,9 @@ void TestCapture() {
         {"mono", MakeMonoCursor(7, 9), false, true},
     };
 
-    CURSORINFO cursor_info{};
-    cursor_info.cbSize = sizeof(cursor_info);
-    const bool showing = GetCursorInfo(&cursor_info) && (cursor_info.flags & CURSOR_SHOWING);
+    MoveMouse(centre_x, centre_y);
+    PumpMessages();
+    const bool showing = WakePointer();
 
     std::string summary = std::string("Screen capture: Desktop Duplication works; the system pointer is ") +
         (showing ? "shown" : "hidden") + ".";
@@ -975,7 +1031,7 @@ void TestCapture() {
         const ULONGLONG deadline = GetTickCount64() + 2500;
         int step = 0;
         while (GetTickCount64() < deadline) {
-            SetCursorPos(centre_x + ((step++ % 2) ? 9 : -9), centre_y);
+            MoveMouse(centre_x + ((step++ % 2) ? 9 : -9), centre_y);
             PumpMessages();
             if (capture.NeedsReinitialize() && !capture.Reinitialize()) {
                 Sleep(50);
@@ -1004,7 +1060,8 @@ void TestCapture() {
         const CapturedPointer& pointer = capture.Pointer();
         const PointerLayers& layers = pointer.layers;
         const Stats stats = CountPixels(layers);
-        summary += "capture " + Describe(layers) + (pointer.drawn_by_system ? " drawn-separately" : " not-separate");
+        summary += "capture type " + std::to_string(pointer.shape_type) + " " + Describe(layers) +
+            (pointer.drawn_by_system ? " drawn-separately" : " not-separate");
         if (gdi_ok) {
             summary += " | GDI " + Describe(from_gdi);
         }

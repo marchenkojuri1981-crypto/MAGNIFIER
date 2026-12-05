@@ -1016,12 +1016,21 @@ void App::ReportPointerSource() {
     }
     reported_pointer_source_ = source;
     ++pointer_reports_;
-    Logger::Info(std::wstring(L"Указатель мыши на лупе: ") +
-        (source == PointerSource::Capture
-            ? L"форма получена от Windows вместе с кадрами захвата экрана"
-            : L"форма прочитана запасным способом, через GDI") +
-        L" (" + magnifier_->PointerDescription() + L"); на рабочем экране Windows рисует его " +
-        (capture_->Pointer().drawn_by_system ? L"отдельно от картинки" : L"на самой картинке либо это пока неизвестно"));
+
+    const CapturedPointer& captured = capture_->Pointer();
+    std::wstring origin = L"форма прочитана запасным способом, через GDI";
+    if (source == PointerSource::Capture) {
+        origin = L"форма получена от Windows вместе с кадрами захвата экрана, ";
+        switch (captured.shape_type) {
+        case kPointerShapeMonochrome: origin += L"одноцветная"; break;
+        case kPointerShapeColor: origin += L"цветная с прозрачностью"; break;
+        case kPointerShapeMaskedColor: origin += L"цветная с маской"; break;
+        default: origin += L"вид " + std::to_wstring(captured.shape_type); break;
+        }
+    }
+    Logger::Info(L"Указатель мыши на лупе: " + origin + L" (" + magnifier_->PointerDescription() +
+        L"); на рабочем экране Windows рисует его " +
+        (captured.drawn_by_system ? L"отдельно от картинки" : L"на самой картинке либо это пока неизвестно"));
 }
 
 void App::CaptureAttemptFailed(ULONGLONG now) {

@@ -102,19 +102,25 @@ std::optional<CaptureFrame> CaptureEngine::AcquireFrame() {
     // Форму указателя можно забрать только сейчас, пока кадр не отпущен.
     UpdatePointer(info);
 
-    hr = resource.As(&current_frame_);
-    if (FAILED(hr)) {
-        duplication_->ReleaseFrame();
-        Logger::Error(L"Failed to query frame texture");
-        frame_acquired_ = false;
-        current_frame_.Reset();
-        return std::nullopt;
+    // Windows отдаёт «кадр» и тогда, когда изменился только указатель мыши (сдвинулся или
+    // сменил форму), а сама картинка осталась прежней. Копировать её заново в этом случае
+    // незачем: на экранах 4K и 8K это десятки и сотни мегабайт на каждое движение мыши.
+    const bool image_changed = !has_frame_ || info.AccumulatedFrames != 0 || info.LastPresentTime.QuadPart != 0;
+    if (image_changed) {
+        hr = resource.As(&current_frame_);
+        if (FAILED(hr)) {
+            duplication_->ReleaseFrame();
+            Logger::Error(L"Failed to query frame texture");
+            frame_acquired_ = false;
+            current_frame_.Reset();
+            return std::nullopt;
+        }
+
+        current_frame_->GetDesc(&frame_desc_);
+
+        context_->CopyResource(staging_.Get(), current_frame_.Get());
+        has_frame_ = true;
     }
-
-    current_frame_->GetDesc(&frame_desc_);
-
-    context_->CopyResource(staging_.Get(), current_frame_.Get());
-    has_frame_ = true;
     last_info_ = info;
 
     duplication_->ReleaseFrame();
@@ -207,6 +213,7 @@ void CaptureEngine::UpdatePointer(const DXGI_OUTDUPL_FRAME_INFO& info) {
 
     pointer_.layers = std::move(layers);
     pointer_.serial = ++pointer_serial_counter_;
+    pointer_.shape_type = static_cast<int>(shape.Type);
 
     // Запоминаем, какому указателю принадлежит форма. Если позже в системе окажется другой
     // указатель, а новой формы так и не придёт, окно лупы поймёт, что эта форма устарела.

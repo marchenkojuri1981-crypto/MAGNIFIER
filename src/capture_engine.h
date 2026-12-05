@@ -23,6 +23,8 @@ struct CapturedPointer {
     PointerLayers layers;
     // Номер изображения: растёт с каждым новым. 0 — изображения ещё нет.
     uint64_t serial{0};
+    // Вид формы, как его назвала Windows (kPointerShapeMonochrome, ...Color, ...MaskedColor).
+    int shape_type{0};
     // Какой указатель был установлен в системе в тот момент, когда пришло это изображение.
     HCURSOR cursor{};
     // true — Windows сейчас рисует указатель на рабочем экране отдельно от картинки, и на
