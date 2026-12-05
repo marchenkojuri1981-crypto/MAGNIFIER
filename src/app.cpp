@@ -490,6 +490,11 @@ bool App::SelectMonitors() {
         ShowStatusMessage(L"Монитор №2 недоступен", kStatusBadgeDurationMs);
         return false;
     }
+    if (list[magnifier].primary) {
+        Logger::Error(L"Monitor #2 (\\\\.\\DISPLAY2) is configured as the primary display");
+        ShowStatusMessage(L"DISPLAY2 must not be the primary display", kStatusBadgeDurationMs);
+        return false;
+    }
 
     int source = find_by_name(config_->Data().source_monitor);
     if (source == magnifier) {
