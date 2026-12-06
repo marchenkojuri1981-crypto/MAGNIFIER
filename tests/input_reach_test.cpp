@@ -36,17 +36,26 @@ namespace {
 
 constexpr wchar_t kAdminClass[] = L"EmInputReachAdmin";
 constexpr wchar_t kObserverClass[] = L"EmInputReachObserver";
+constexpr wchar_t kBystanderClass[] = L"EmInputReachBystander";
 constexpr wchar_t kObserverSwitch[] = L"--observer";
+constexpr wchar_t kBystanderSwitch[] = L"--bystander";
 
 constexpr UINT kMsgPhase = WM_APP + 1;  // wparam — номер этапа; 0 — пауза между этапами
 constexpr UINT kMsgFinish = WM_APP + 2; // наблюдателю: записать итоги и выйти
+// Наблюдателю: удерживать указатель в прямоугольнике (wparam: 0 — перестать, 2 — в окне
+// администратора, 3 — в окне посторонней обычной программы). Так лупа не пускает указатель
+// на свой экран.
+constexpr UINT kMsgConfine = WM_APP + 3;
+// Наблюдателю: самому переставить указатель в точку (lparam — координаты).
+constexpr UINT kMsgPlace = WM_APP + 4;
 
 constexpr int kHotkeyId = 1;
 // Клавиши, на которые не откликается ни одна программа.
 constexpr WORD kProbeKey = VK_F13;
 constexpr WORD kHotkeyKey = VK_F14;
 
-constexpr int kPhaseCount = 4; // этап 0 — пауза, 1…3 — измерения
+constexpr int kPhaseCount = 6; // этап 0 — пауза, 1…5 — измерения
+constexpr int kEscapeAttempts = 10;
 constexpr int kMoveCount = 24;
 constexpr int kKeyPresses = 2;
 constexpr int kHotkeyPresses = 2;
@@ -58,6 +67,12 @@ constexpr DWORD kIntegrityHigh = 0x3000;
 // Окна стоят рядом и помещаются на экране 1024×768 — таком, как у сборочной машины.
 constexpr RECT kAdminRect{ 20, 20, 420, 270 };
 constexpr RECT kObserverRect{ 440, 20, 840, 270 };
+constexpr RECT kBystanderRect{ 20, 300, 420, 550 };
+
+// Прямоугольник внутри окна, в котором наблюдатель удерживает указатель.
+RECT ConfineRect(const RECT& window) {
+    return RECT{ window.left + 40, window.top + 40, window.right - 40, window.bottom - 40 };
+}
 
 bool g_actions = false;
 
@@ -161,6 +176,14 @@ struct PhaseCounters {
     long caret_events{0};      // сообщения о каретке из окна администратора
     long caret_seen{0};        // GetGUIThreadInfo показала каретку окна администратора
     long foreground{0};        // активное окно в начале этапа: 1 — своё, 2 — администратора
+    long confine_ok{0};        // ClipCursor ответила «удалось»
+    long confine_failed{0};    // ClipCursor ответила отказом
+    long confine_error{0};     // код последнего отказа
+    long inside{0};            // опросов, когда указатель был внутри прямоугольника удержания
+    long outside{0};           // опросов, когда указатель оказался снаружи
+    long place_ok{0};          // SetCursorPos переставила указатель
+    long place_failed{0};      // SetCursorPos не сработала
+    long place_error{0};
 };
 
 PhaseCounters g_counters[kPhaseCount];
@@ -173,6 +196,8 @@ bool g_have_cursor = false;
 DWORD g_last_input_time = 0;
 std::wstring g_result_path;
 ULONGLONG g_observer_deadline = 0;
+bool g_confine = false;
+RECT g_confine_rect{};
 
 LRESULT CALLBACK ObserverMouseProc(int code, WPARAM wparam, LPARAM lparam) {
     if (code >= 0) {
@@ -214,8 +239,23 @@ void CALLBACK ObserverWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG i
 void ObserverPoll() {
     PhaseCounters& counters = g_counters[g_phase];
 
+    // Как лупа: ограничение ставится заново на каждом такте.
+    if (g_confine) {
+        if (ClipCursor(&g_confine_rect)) {
+            ++counters.confine_ok;
+        } else {
+            ++counters.confine_failed;
+            counters.confine_error = static_cast<long>(GetLastError());
+        }
+    }
+
     POINT cursor{};
     if (GetCursorPos(&cursor)) {
+        if (g_confine) {
+            const bool within = cursor.x >= g_confine_rect.left && cursor.x < g_confine_rect.right &&
+                cursor.y >= g_confine_rect.top && cursor.y < g_confine_rect.bottom;
+            ++(within ? counters.inside : counters.outside);
+        }
         if (g_have_cursor && (cursor.x != g_last_cursor.x || cursor.y != g_last_cursor.y)) {
             ++counters.polled_moves;
         }
@@ -264,7 +304,11 @@ void ObserverWriteResults(bool hooks_installed, bool hotkey_registered) {
             << " cursor_failures=" << c.cursor_failures << " async_key=" << c.async_key
             << " async_button=" << c.async_button << " input_times=" << c.input_times
             << " focus_events=" << c.focus_events << " caret_events=" << c.caret_events
-            << " caret_seen=" << c.caret_seen << " foreground=" << c.foreground << "\n";
+            << " caret_seen=" << c.caret_seen << " foreground=" << c.foreground
+            << " confine_ok=" << c.confine_ok << " confine_failed=" << c.confine_failed
+            << " confine_error=" << c.confine_error << " inside=" << c.inside << " outside=" << c.outside
+            << " place_ok=" << c.place_ok << " place_failed=" << c.place_failed
+            << " place_error=" << c.place_error << "\n";
     }
     const std::string text = out.str();
     HANDLE file = CreateFileW(g_result_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -283,7 +327,31 @@ LRESULT CALLBACK ObserverWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         g_counters[g_phase].foreground = foreground == hwnd ? 1 : (foreground && foreground == g_admin_window) ? 2 : 0;
         return 0;
     }
+    case kMsgConfine:
+        g_confine = wparam != 0;
+        if (g_confine) {
+            g_confine_rect = ConfineRect(wparam == 2 ? kAdminRect : kBystanderRect);
+        } else {
+            ClipCursor(nullptr);
+        }
+        return 0;
+    case kMsgPlace: {
+        const POINT wanted{ static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam)) };
+        SetLastError(0);
+        const BOOL accepted = SetCursorPos(wanted.x, wanted.y);
+        const DWORD error = GetLastError();
+        POINT actual{};
+        GetCursorPos(&actual);
+        if (accepted && actual.x == wanted.x && actual.y == wanted.y) {
+            ++g_counters[g_phase].place_ok;
+        } else {
+            ++g_counters[g_phase].place_failed;
+            g_counters[g_phase].place_error = static_cast<long>(error);
+        }
+        return 0;
+    }
     case kMsgFinish:
+        ClipCursor(nullptr);
         PostQuitMessage(0);
         return 0;
     case WM_HOTKEY:
@@ -365,6 +433,59 @@ int RunObserver(const std::wstring& result_path, HWND admin_window) {
         UnhookWinEvent(caret_hook);
     }
     DestroyWindow(g_observer_window);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Посторонняя обычная программа: просто окно, которое можно сделать активным. Нужна для
+// сравнения: лупа всегда работает «за спиной» у активной программы.
+// ---------------------------------------------------------------------------------------------
+
+LRESULT CALLBACK BystanderWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    switch (msg) {
+    case kMsgFinish:
+        PostQuitMessage(0);
+        return 0;
+    case WM_TIMER:
+        if (GetTickCount64() >= g_observer_deadline) {
+            PostQuitMessage(0);
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const HDC dc = BeginPaint(hwnd, &paint);
+        FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+        EndPaint(hwnd, &paint);
+        return 0;
+    }
+    default:
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+int RunBystander() {
+    g_observer_deadline = GetTickCount64() + 90000;
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = BystanderWndProc;
+    window_class.hInstance = GetModuleHandleW(nullptr);
+    window_class.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    window_class.lpszClassName = kBystanderClass;
+    RegisterClassW(&window_class);
+    const HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kBystanderClass, L"bystander", WS_POPUP,
+        kBystanderRect.left, kBystanderRect.top, kBystanderRect.right - kBystanderRect.left,
+        kBystanderRect.bottom - kBystanderRect.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) {
+        return 2;
+    }
+    SetTimer(window, 1, 500, nullptr);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    UpdateWindow(window);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DestroyWindow(window);
     return 0;
 }
 
@@ -464,8 +585,33 @@ void PressButtonsAndKeys(const RECT& rect) {
     }
 }
 
-// Запускает копию программы наблюдателем; lower — с обычными правами вместо прав администратора.
-bool SpawnObserver(const std::wstring& command_line, bool lower, PROCESS_INFORMATION& process, std::string& failure) {
+// Наблюдатель удерживает указатель в прямоугольнике внутри окна и сам переставляет его, а мы
+// пробуем вывести указатель наружу. Так проверяется, действует ли «не пускать указатель на экран
+// лупы», пока активно это окно.
+void TryToEscape(HWND observer, const RECT& window, WPARAM which) {
+    const RECT confine = ConfineRect(window);
+    MoveMouseTo((confine.left + confine.right) / 2, (confine.top + confine.bottom) / 2);
+    Pump(80);
+    PostMessageW(observer, kMsgConfine, which, 0);
+    Pump(150);
+    for (int i = 0; i < kEscapeAttempts; ++i) {
+        MoveMouseTo(confine.left + 20 + i * 10, confine.bottom + 150); // далеко под окном
+        Pump(60);
+        MoveMouseTo(confine.left + 20 + i * 10, confine.top + 20);
+        Pump(40);
+    }
+    for (int i = 0; i < 3; ++i) {
+        const LONG x = confine.left + 30 + i * 40;
+        const LONG y = confine.top + 30 + i * 20;
+        PostMessageW(observer, kMsgPlace, 0, MAKELPARAM(x, y));
+        Pump(80);
+    }
+    PostMessageW(observer, kMsgConfine, 0, 0);
+    Pump(150);
+}
+
+// Запускает копию программы; lower — с обычными правами вместо прав администратора.
+bool SpawnCopy(const std::wstring& command_line, bool lower, PROCESS_INFORMATION& process, std::string& failure) {
     std::vector<wchar_t> buffer(command_line.begin(), command_line.end());
     buffer.push_back(L'\0');
     STARTUPINFOW startup{};
@@ -593,11 +739,11 @@ int RunAdmin() {
     PROCESS_INFORMATION process{};
     std::string failure;
     bool lowered = integrity >= kIntegrityHigh;
-    if (lowered && !SpawnObserver(command_line, true, process, failure)) {
+    if (lowered && !SpawnCopy(command_line, true, process, failure)) {
         Warn("could not start the observer with ordinary rights (" + failure + "); running it with the same rights");
         lowered = false;
     }
-    if (!lowered && !process.hProcess && !SpawnObserver(command_line, false, process, failure)) {
+    if (!lowered && !process.hProcess && !SpawnCopy(command_line, false, process, failure)) {
         Warn("inconclusive: could not start the observer: " + failure);
         DestroyWindow(admin);
         return 0;
@@ -663,6 +809,46 @@ int RunAdmin() {
     PostMessageW(observer, kMsgPhase, 0, 0);
     Pump(150);
 
+    // Этап 4 — окно администратора активно: удаётся ли удержать указатель в прямоугольнике
+    // и переставить его.
+    const bool admin_active_again = ActivateByClick(admin, kAdminRect);
+    PostMessageW(observer, kMsgPhase, 4, 0);
+    Pump(150);
+    TryToEscape(observer, kAdminRect, 2);
+    PostMessageW(observer, kMsgPhase, 0, 0);
+    Pump(150);
+
+    // Этап 5 — то же при активном окне посторонней обычной программы, для сравнения: так лупа
+    // работает всегда.
+    bool bystander_active = false;
+    PROCESS_INFORMATION bystander_process{};
+    std::string bystander_failure;
+    const std::wstring bystander_command = L"\"" + std::wstring(module_path) + L"\" " + kBystanderSwitch;
+    if (SpawnCopy(bystander_command, lowered, bystander_process, bystander_failure)) {
+        HWND bystander = nullptr;
+        for (int attempt = 0; attempt < 100 && !bystander; ++attempt) {
+            Pump(100);
+            bystander = FindWindowW(kBystanderClass, nullptr);
+        }
+        if (bystander) {
+            Pump(200);
+            bystander_active = ActivateByClick(bystander, kBystanderRect);
+            PostMessageW(observer, kMsgPhase, 5, 0);
+            Pump(150);
+            TryToEscape(observer, kBystanderRect, 3);
+            PostMessageW(observer, kMsgPhase, 0, 0);
+            Pump(150);
+            PostMessageW(bystander, kMsgFinish, 0, 0);
+        }
+        if (WaitForSingleObject(bystander_process.hProcess, 5000) != WAIT_OBJECT_0) {
+            TerminateProcess(bystander_process.hProcess, 3);
+        }
+        CloseHandle(bystander_process.hThread);
+        CloseHandle(bystander_process.hProcess);
+    } else {
+        Warn("could not start the bystander program: " + bystander_failure);
+    }
+
     DestroyCaret();
     PostMessageW(observer, kMsgFinish, 0, 0);
     if (WaitForSingleObject(process.hProcess, 15000) != WAIT_OBJECT_0) {
@@ -707,6 +893,25 @@ int RunAdmin() {
     Note("3. ADMIN window active (" + YesNo(admin_still_active && r["p3.foreground"] == 2) +
         "), pointer over an ordinary window: " + describe("p3", false));
 
+    const auto confinement = [&r](const std::string& phase) {
+        std::string text = "ClipCursor accepted " + std::to_string(r[phase + ".confine_ok"]) + " times, refused " +
+            std::to_string(r[phase + ".confine_failed"]);
+        if (r[phase + ".confine_failed"] != 0) {
+            text += " (error " + std::to_string(r[phase + ".confine_error"]) + ")";
+        }
+        text += "; while we pushed the pointer out " + std::to_string(kEscapeAttempts) + " times it was seen inside " +
+            std::to_string(r[phase + ".inside"]) + " times, OUTSIDE " + std::to_string(r[phase + ".outside"]) +
+            "; SetCursorPos worked " + std::to_string(r[phase + ".place_ok"]) + " of 3 times";
+        if (r[phase + ".place_failed"] != 0) {
+            text += " (error " + std::to_string(r[phase + ".place_error"]) + ")";
+        }
+        return text;
+    };
+    Note("4. ADMIN window active (" + YesNo(admin_active_again && r["p4.foreground"] == 2) +
+        "), keeping the pointer inside a rectangle: " + confinement("p4"));
+    Note("5. another ordinary program active (" + YesNo(bystander_active) +
+        "), keeping the pointer inside a rectangle: " + confinement("p5"));
+
     const bool control_ok = r["p1.hook_moves"] > 0 && r["p1.polled_moves"] > 0;
     if (!control_ok) {
         Warn("inconclusive: simulated input did not reach even an ordinary window on this desktop");
@@ -741,6 +946,9 @@ int main() {
     if (argv && argc >= 4 && std::wcscmp(argv[1], kObserverSwitch) == 0) {
         const HWND admin = reinterpret_cast<HWND>(static_cast<UINT_PTR>(std::wcstoull(argv[2], nullptr, 10)));
         return RunObserver(argv[3], admin);
+    }
+    if (argv && argc >= 2 && std::wcscmp(argv[1], kBystanderSwitch) == 0) {
+        return RunBystander();
     }
     return RunAdmin();
 }

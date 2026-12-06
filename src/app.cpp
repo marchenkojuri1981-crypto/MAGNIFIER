@@ -481,10 +481,11 @@ bool App::InitializeComponents() {
     tracking_->SetMouseCallback([this](const POINT& pt) {
         NoteMouseMoved(pt);
     });
-    tracking_->SetFocusCallback([this](const RECT& rect, bool by_mouse) {
-        focus_rect_ = rect;
-        focus_by_mouse_ = by_mouse;
-        focus_in_view_ = ViewAlreadyInside(rect);
+    tracking_->SetFocusCallback([this](const FocusChange& change) {
+        focus_rect_ = change.rect;
+        focus_by_mouse_ = change.by_mouse;
+        // К только что появившемуся окну вид идёт всегда; внутри прежнего — только если нужно.
+        focus_in_view_ = change.same_window && ViewAlreadyInside(change.rect);
         last_focus_tick_ = GetTickCount64();
         MarkUserActivity();
     });
@@ -1206,8 +1207,8 @@ void App::UpdateViewState() {
             // меняется от одного её движения: каждая строка меню или выпадающего списка под
             // указателем «получает фокус». Раньше стоило указателю на мгновение остановиться,
             // как вид уезжал к середине меню, а при следующем движении мыши возвращался —
-            // картинка дёргалась. Незачем вести вид и к середине большого окна, внутри
-            // которого он уже находится.
+            // картинка дёргалась. Незачем вести вид и к середине большого окна, если фокус
+            // сменился внутри него, а вид и так уже в этом окне.
             if (focus_by_mouse_ || focus_in_view_) {
                 return false;
             }

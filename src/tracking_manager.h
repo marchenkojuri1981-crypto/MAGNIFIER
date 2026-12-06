@@ -23,6 +23,13 @@ struct TrackingState {
     TrackingMode mode{TrackingMode::Auto};
 };
 
+// Смена фокуса ввода.
+struct FocusChange {
+    RECT rect{};             // окно, получившее фокус (у многих программ — всё окно целиком)
+    bool by_mouse{false};    // фокус сменился из-за действий мышью (см. MouseDriven)
+    bool same_window{false}; // фокус остался в том же окне верхнего уровня, что и в прошлый раз
+};
+
 // Следит за кареткой, мышью и фокусом.
 //
 // Каретку ищем тремя способами, от дешёвого к дорогому:
@@ -36,8 +43,7 @@ class TrackingManager {
 public:
     using CaretCallback = std::function<void(const POINT&)>;
     using MouseCallback = std::function<void(const POINT&)>;
-    // Второй параметр: фокус сменился из-за действий мышью (см. MouseDriven).
-    using FocusCallback = std::function<void(const RECT&, bool)>;
+    using FocusCallback = std::function<void(const FocusChange&)>;
     using WheelCallback = std::function<bool(int)>;
     using ClickCallback = std::function<void(const POINT&)>;
 
@@ -128,6 +134,7 @@ private:
     TrackingMode mode_{TrackingMode::Auto};
     ULONGLONG follow_caret_until_{0};
     InputOrigin input_origin_;
+    HWND last_focus_root_{};
 
     HWND notify_window_{};
     std::shared_ptr<WorkerShared> worker_shared_;

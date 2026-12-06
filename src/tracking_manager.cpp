@@ -748,10 +748,14 @@ void CALLBACK TrackingManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwn
         // Фокус меняется и тогда, когда указатель мыши просто идёт по строкам меню или
         // выпадающего списка: каждая строка под ним «получает фокус».
         const bool by_mouse = self->MouseDriven();
-        if (self->focus_callback_ && hwnd) {
-            RECT rect{};
-            if (GetWindowRect(hwnd, &rect)) {
-                self->focus_callback_(rect, by_mouse);
+        if (hwnd) {
+            FocusChange change;
+            change.by_mouse = by_mouse;
+            const HWND root = GetAncestor(hwnd, GA_ROOT);
+            change.same_window = root && root == self->last_focus_root_;
+            self->last_focus_root_ = root;
+            if (self->focus_callback_ && GetWindowRect(hwnd, &change.rect)) {
+                self->focus_callback_(change);
             }
         }
         // В режиме Auto после действия мышью каретку не ищем: вид всё равно остаётся с мышью,
