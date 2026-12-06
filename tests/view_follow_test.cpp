@@ -331,23 +331,31 @@ void TestInputOrigin() {
     CHECK(!mouse.MouseDriven(11001, window));
     CHECK(mouse.MouseDriven(9990, window)); // отметка чуть «из будущего» — не устарела
 
-    // После мыши нажали клавишу: дальше управляет клавиатура, хотя мышь двигалась только что.
+    // После мыши нажали клавишу: дальше управляет клавиатура, хотя мышь двигалась только что —
+    // даже в то же самое мгновение по часам.
     InputOrigin then_key = mouse;
-    then_key.NoteKey(10050);
+    then_key.NoteKey();
+    CHECK(!then_key.MouseDriven(10000, window));
     CHECK(!then_key.MouseDriven(10060, window));
     // Мышь двинулась снова — снова управляет мышь.
     then_key.NoteMouse(10100);
     CHECK(then_key.MouseDriven(10110, window));
 
-    // Клавиша была раньше мыши или в то же мгновение.
+    // Клавиша была раньше мыши.
     InputOrigin key_first;
-    key_first.NoteKey(20000);
+    key_first.NoteKey();
     CHECK(!key_first.MouseDriven(20010, window));
     key_first.NoteMouse(20000);
     CHECK(key_first.MouseDriven(20010, window));
     key_first.NoteMouse(20500);
     CHECK(key_first.MouseDriven(21000, window));
     CHECK(!key_first.MouseDriven(22000, window));
+
+    // Отметка времени «ноль» ничем не особенна (сразу после включения компьютера).
+    InputOrigin at_zero;
+    at_zero.NoteMouse(0);
+    CHECK(at_zero.MouseDriven(500, window));
+    CHECK(!at_zero.MouseDriven(1500, window));
 }
 
 } // namespace

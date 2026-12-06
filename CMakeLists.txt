@@ -89,7 +89,8 @@ endif()
 # Проверочные программы. PointerLayersTest (разбор форм указателя) и ViewFollowTest (расчёты
 # слежения вида за мышью и фокусом) от Windows не зависят, PointerWindowsTest проверяет чтение
 # указателя через GDI и отрисовку через Direct3D, InputReachTest — что программа без прав
-# администратора видит, пока активно окно администратора.
+# администратора видит, пока активно окно администратора, TrackingFocusTest — как лупа узнаёт
+# о смене фокуса в настоящих меню и выпадающих списках.
 option(EM_BUILD_TESTS "Build the self-check programs" ON)
 
 if (EM_BUILD_TESTS)
@@ -137,7 +138,28 @@ if (EM_BUILD_TESTS)
         shell32
     )
 
-    foreach(test_target PointerLayersTest ViewFollowTest PointerWindowsTest InputReachTest)
+    add_executable(TrackingFocusTest
+        tests/tracking_focus_test.cpp
+        src/tracking_manager.cpp
+        src/input_manager.cpp
+        src/logger.cpp
+    )
+
+    target_link_libraries(TrackingFocusTest PRIVATE
+        user32
+        gdi32
+        shell32
+        shcore
+        ole32
+        oleaut32
+        oleacc
+    )
+
+    if (MSVC)
+        target_link_libraries(TrackingFocusTest PRIVATE uiautomationcore)
+    endif()
+
+    foreach(test_target PointerLayersTest ViewFollowTest PointerWindowsTest InputReachTest TrackingFocusTest)
         target_include_directories(${test_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/resources

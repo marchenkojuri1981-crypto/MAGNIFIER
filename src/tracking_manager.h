@@ -82,7 +82,7 @@ public:
     // Приложение сообщает о вводе, которого перехватчик мыши не видит: о движении указателя,
     // замеченном по его положению, и о нажатиях клавиш.
     void NoteMouseActivity() { input_origin_.NoteMouse(GetTickCount64()); }
-    void NoteKeyPress() { input_origin_.NoteKey(GetTickCount64()); }
+    void NoteKeyPress() { input_origin_.NoteKey(); }
     // true — пользователь прямо сейчас работает мышью: последним его действием было движение
     // мыши, щелчок или прокрутка, и клавиш он после этого не нажимал.
     bool MouseDriven() const;

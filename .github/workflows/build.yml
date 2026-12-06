@@ -68,6 +68,15 @@ jobs:
           & build/Release/InputReachTest.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # Настоящие меню и выпадающий список: смена фокуса от движения мыши должна быть отнесена
+      # к мыши, от клавиш — к клавиатуре.
+      - name: Test focus changes in menus and lists
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & build/Release/TrackingFocusTest.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Test pointer reading and drawing
         shell: pwsh
         timeout-minutes: 10

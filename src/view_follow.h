@@ -52,22 +52,24 @@ bool FocusAlreadyInView(float center_x, float center_y, float view_width, float 
 // и уводить вид к «элементу с фокусом» нельзя.
 class InputOrigin {
 public:
-    // Отметки времени — в миллисекундах от любого общего начала отсчёта; ноль значит «не было».
-    void NoteMouse(unsigned long long tick) { mouse_tick_ = tick; }
-    void NoteKey(unsigned long long tick) { key_tick_ = tick; }
+    // tick — время события в миллисекундах от любого общего начала отсчёта.
+    void NoteMouse(unsigned long long tick) {
+        mouse_tick_ = tick;
+        mouse_seen_ = true;
+        key_after_mouse_ = false;
+    }
+    void NoteKey() { key_after_mouse_ = true; }
 
     // true — последнее действие пользователя сделано мышью, и не раньше чем window_ms назад.
     bool MouseDriven(unsigned long long now, unsigned long long window_ms) const {
-        if (mouse_tick_ == 0) {
+        if (!mouse_seen_ || key_after_mouse_) {
             return false;
         }
-        if (now > mouse_tick_ && now - mouse_tick_ > window_ms) {
-            return false;
-        }
-        return key_tick_ <= mouse_tick_;
+        return !(now > mouse_tick_ && now - mouse_tick_ > window_ms);
     }
 
 private:
     unsigned long long mouse_tick_{0};
-    unsigned long long key_tick_{0};
+    bool mouse_seen_{false};
+    bool key_after_mouse_{false};
 };
