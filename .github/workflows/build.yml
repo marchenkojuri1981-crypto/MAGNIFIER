@@ -53,6 +53,21 @@ jobs:
           & build/Release/PointerLayersTest.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      - name: Test view following
+        shell: pwsh
+        run: |
+          & build/Release/ViewFollowTest.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # Что программа без прав администратора видит поверх окна администратора. Неудачей
+      # считается только одно: если положение указателя мыши там узнать нельзя.
+      - name: Test input reach over administrator windows
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          & build/Release/InputReachTest.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Test pointer reading and drawing
         shell: pwsh
         timeout-minutes: 10

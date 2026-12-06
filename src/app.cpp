@@ -11,6 +11,7 @@
 #include "tracking_manager.h"
 #include "tray_icon.h"
 #include "version.h"
+#include "view_follow.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,6 +50,8 @@ constexpr ULONGLONG kStatusBadgeDurationMs = 2000;
 constexpr float kPreviousCenterRecordThreshold = 160.0f;
 constexpr ULONGLONG kPreviousCenterRecordCooldownMs = 500;
 constexpr float kClickLimitPixelsPerSecond = 50.0f;
+// Сдвиг цели не больше этого (в точках рабочего экрана за такт) вид повторяет точь-в-точь.
+constexpr float kFollowRigidPixels = 12.0f;
 constexpr ULONGLONG kEndHoldThresholdMs = 1000;
 constexpr ULONGLONG kEndIgnoreCursorMs = 500;
 
@@ -476,24 +479,12 @@ bool App::InitializeComponents() {
         }
     });
     tracking_->SetMouseCallback([this](const POINT& pt) {
-        POINT previous = mouse_position_;
-        bool moved = (pt.x != previous.x) || (pt.y != previous.y);
-        mouse_position_ = pt;
-        last_mouse_tick_ = GetTickCount64();
-        if (moved) {
-            click_lock_active_ = false;
-        }
-        if (messenger_zone_active_) {
-            int dx = std::abs(pt.x - messenger_anchor_.x);
-            int dy = std::abs(pt.y - messenger_anchor_.y);
-            if (dx > 10 || dy > 10) {
-                messenger_zone_active_ = false;
-            }
-        }
-        MarkUserActivity();
+        NoteMouseMoved(pt);
     });
-    tracking_->SetFocusCallback([this](const RECT& rect) {
+    tracking_->SetFocusCallback([this](const RECT& rect, bool by_mouse) {
         focus_rect_ = rect;
+        focus_by_mouse_ = by_mouse;
+        focus_in_view_ = ViewAlreadyInside(rect);
         last_focus_tick_ = GetTickCount64();
         MarkUserActivity();
     });
@@ -605,6 +596,13 @@ bool App::OnKeyEvent(WPARAM msg, DWORD vk) {
     }
     MarkUserActivity();
     const ULONGLONG now = GetTickCount64();
+
+    // С этого нажатия компьютером управляет клавиатура: смена фокуса после него — уже не
+    // следствие движения мыши. Автоповтор зажатого Shift, Ctrl или Alt новым нажатием не
+    // считается: внутри перехватчика GetAsyncKeyState показывает состояние ДО этого события.
+    if (key_down && tracking_ && (!IsModifierKey(vk) || !KeyDown(static_cast<int>(vk)))) {
+        tracking_->NoteKeyPress();
+    }
 
     if (vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_CONTROL) {
         if (key_down) {
@@ -901,6 +899,7 @@ void App::Update() {
     if (tracking_) {
         tracking_->DispatchAsyncResults();
     }
+    PollMousePosition();
     FlushDeferredWork(now);
     RetryTrayIcon(now);
     ProcessDisplayChange(now);
@@ -1131,11 +1130,10 @@ void App::UpdateViewState() {
     // Перехватчик мыши сообщает, куда указатель «хотел» попасть, — ещё до того, как Windows
     // остановила его у края экрана или у границы, за которую он не пускается. Поэтому у края
     // такая точка оказывается за пределами экрана, и указатель на лупе пропадал. Настоящее
-    // положение спрашиваем у системы.
-    POINT actual_cursor{};
-    if (GetCursorPos(&actual_cursor)) {
-        mouse_position_ = actual_cursor;
-    }
+    // положение спрашиваем у системы — и заодно замечаем движение, о котором перехватчик
+    // не сообщил (см. PollMousePosition). Больше всего такого движения приходится именно на
+    // этот момент: перед ним программа ждала очередной кадр экрана.
+    PollMousePosition();
 
     auto mouse_source = screen_to_source(mouse_position_);
     if (mouse_source) {
@@ -1201,6 +1199,27 @@ void App::UpdateViewState() {
         }
         if (Elapsed(now, last_focus_tick_) > kFocusFollowTimeoutMs) {
             return false;
+        }
+        if (tracking_mode_ == TrackingMode::Auto) {
+            // В режиме Auto вид идёт за фокусом, только если фокус сменили с клавиатуры (Tab,
+            // стрелки, Alt+Tab) или сама программа. Пока пользователь работает мышью, фокус
+            // меняется от одного её движения: каждая строка меню или выпадающего списка под
+            // указателем «получает фокус». Раньше стоило указателю на мгновение остановиться,
+            // как вид уезжал к середине меню, а при следующем движении мыши возвращался —
+            // картинка дёргалась. Незачем вести вид и к середине большого окна, внутри
+            // которого он уже находится.
+            if (focus_by_mouse_ || focus_in_view_) {
+                return false;
+            }
+            // После смены фокуса пользователь двинул мышь или в окне нашлась каретка: вид отдан
+            // им. Раньше, стоило мыши или каретке на мгновение затихнуть, вид уезжал от них
+            // к середине окна.
+            if (last_mouse_tick_ > last_focus_tick_) {
+                return false;
+            }
+            if (last_caret_tick_ >= last_focus_tick_ && screen_to_source(caret_position_)) {
+                return false;
+            }
         }
         auto focus_source = rect_center_to_source(focus_rect_);
         if (focus_source) {
@@ -1282,8 +1301,12 @@ void App::UpdateViewState() {
             } else {
                 float dx = target.x - current_center_x_;
                 float dy = target.y - current_center_y_;
-                float distance = std::sqrt(dx * dx + dy * dy);
-                if (distance > dead_zone_pixels_) {
+                // Пока цель в спокойной зоне вокруг центра, вид стоит. Вышла за край — вид идёт
+                // за ней шаг в шаг (см. FollowStep), а не рывками, как раньше.
+                const float step_x = FollowStep(dx, dead_zone_pixels_, kFollowRigidPixels, smoothing_factor_);
+                const float step_y = FollowStep(dy, dead_zone_pixels_, kFollowRigidPixels, smoothing_factor_);
+                if (step_x != 0.0f || step_y != 0.0f) {
+                    float distance = std::sqrt(dx * dx + dy * dy);
                     if (distance >= kPreviousCenterRecordThreshold) {
                         if (!has_previous_center_ || Elapsed(now, previous_center_saved_tick_) >= kPreviousCenterRecordCooldownMs) {
                             previous_center_x_ = current_center_x_;
@@ -1292,8 +1315,8 @@ void App::UpdateViewState() {
                             previous_center_saved_tick_ = now;
                         }
                     }
-                    float new_center_x = current_center_x_ + dx * smoothing_factor_;
-                    float new_center_y = current_center_y_ + dy * smoothing_factor_;
+                    float new_center_x = current_center_x_ + step_x;
+                    float new_center_y = current_center_y_ + step_y;
                     ApplyClickMovementLimit(new_center_x, new_center_y, now);
                     current_center_x_ = new_center_x;
                     current_center_y_ = new_center_y;
@@ -1318,14 +1341,52 @@ void App::UpdateViewState() {
     current_center_x_ = std::clamp(current_center_x_, half_w, frame_width - half_w);
     current_center_y_ = std::clamp(current_center_y_, half_h, frame_height - half_h);
 
-    float left = current_center_x_ - half_w;
-    float top = current_center_y_ - half_h;
-
-    view_state_.source_region.left = static_cast<LONG>(std::floor(left));
-    view_state_.source_region.top = static_cast<LONG>(std::floor(top));
-    view_state_.source_region.right = static_cast<LONG>(std::ceil(left + view_width));
-    view_state_.source_region.bottom = static_cast<LONG>(std::ceil(top + view_height));
+    const ViewRegion region = RegionAround(current_center_x_, current_center_y_, zoom_,
+        static_cast<long>(desc.Width), static_cast<long>(desc.Height));
+    view_state_.source_region.left = region.left;
+    view_state_.source_region.top = region.top;
+    view_state_.source_region.right = region.right;
+    view_state_.source_region.bottom = region.bottom;
     view_state_.zoom = zoom_;
+}
+
+// Указатель мыши сдвинулся. Сюда приходят и сообщения перехватчика мыши, и движение,
+// замеченное по положению указателя (PollMousePosition).
+void App::NoteMouseMoved(const POINT& pt) {
+    const bool moved = pt.x != mouse_position_.x || pt.y != mouse_position_.y;
+    mouse_position_ = pt;
+    last_mouse_tick_ = GetTickCount64();
+    if (moved) {
+        click_lock_active_ = false;
+    }
+    if (messenger_zone_active_) {
+        int dx = std::abs(pt.x - messenger_anchor_.x);
+        int dy = std::abs(pt.y - messenger_anchor_.y);
+        if (dx > 10 || dy > 10) {
+            messenger_zone_active_ = false;
+        }
+    }
+    MarkUserActivity();
+}
+
+// Замечает движение мыши по положению указателя, а не только по сообщениям перехватчика.
+//
+// Пока активно окно программы, запущенной от имени администратора (Диспетчер задач — всегда
+// такое), Windows не сообщает о мыши и клавишах перехватчикам программ без этих прав. Раньше
+// вид в это время стоял на месте, пока такое окно не закроют или не сменят. Положение же
+// указателя узнать можно всегда.
+void App::PollMousePosition() {
+    POINT actual{};
+    if (!GetCursorPos(&actual)) {
+        return; // экран блокировки, запрос UAC
+    }
+    if (actual.x == mouse_position_.x && actual.y == mouse_position_.y) {
+        return;
+    }
+    NoteMouseMoved(actual);
+    if (tracking_) {
+        tracking_->NoteMouseActivity();
+    }
 }
 
 void App::ApplyCursorBlocking() {
@@ -1547,6 +1608,13 @@ bool App::RegisterMessageWindow() {
     }
 
     taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
+    // Если лупа запущена от имени администратора, Windows не пропускает к её окну сообщения
+    // программ без таких прав, в том числе Проводника. Два сообщения разрешаем явно: о том,
+    // что Проводник перезапустился (иначе значок лупы не вернулся бы), и о щелчках по значку.
+    if (taskbar_created_message_ != 0) {
+        ChangeWindowMessageFilterEx(message_window_, taskbar_created_message_, MSGFLT_ALLOW, nullptr);
+    }
+    ChangeWindowMessageFilterEx(message_window_, TrayIcon::kCallbackMessage, MSGFLT_ALLOW, nullptr);
     session_notifications_ = WTSRegisterSessionNotification(message_window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
     return true;
 }
@@ -1925,9 +1993,22 @@ void App::CheckInactivity(ULONGLONG now) {
         return;
     }
 
-    if (Elapsed(now, last_user_activity_tick_) >= kInactivityRestartMs) {
-        RestartApplication(true);
+    if (Elapsed(now, last_user_activity_tick_) < kInactivityRestartMs) {
+        return;
     }
+    // О клавишах и щелчках в окне программы, запущенной от имени администратора, лупа не знает
+    // (см. PollMousePosition), но когда пользователь последний раз что-то нажимал или двигал,
+    // Windows сообщает всегда. Перезапускаться, пока он работает в таком окне, незачем.
+    LASTINPUTINFO last_input{};
+    last_input.cbSize = sizeof(last_input);
+    if (GetLastInputInfo(&last_input)) {
+        const DWORD idle_ms = GetTickCount() - last_input.dwTime;
+        if (idle_ms < kInactivityRestartMs) {
+            last_user_activity_tick_ = now - idle_ms;
+            return;
+        }
+    }
+    RestartApplication(true);
 }
 
 void App::CheckHooksHealth(ULONGLONG now) {
@@ -2125,10 +2206,15 @@ std::optional<FloatPoint> App::ScreenToSource(const POINT& pt) const {
     if (!monitors_selected_) {
         return std::nullopt;
     }
-    const RECT& bounds = source_monitor_.bounds;
-    if (!PointInRect(bounds, pt)) {
+    if (!PointInRect(source_monitor_.bounds, pt)) {
         return std::nullopt;
     }
+    return SourceFromScreen(pt);
+}
+
+// То же, что ScreenToSource, но для любой точки: в том числе за пределами рабочего экрана.
+FloatPoint App::SourceFromScreen(const POINT& pt) const {
+    const RECT& bounds = source_monitor_.bounds;
 
     // Программа работает в физических пикселях (Per-Monitor DPI Aware), а кадр захвата — это
     // те же пиксели монитора, поэтому масштаб Windows (125 %, 150 %…) здесь не участвует.
@@ -2153,6 +2239,26 @@ std::optional<FloatPoint> App::ScreenToSource(const POINT& pt) const {
     converted.x = static_cast<float>(pt.x - bounds.left) * scale_x;
     converted.y = static_cast<float>(pt.y - bounds.top) * scale_y;
     return converted;
+}
+
+// true — вести вид к этому окну незачем: оно не помещается на экране лупы целиком, а вид уже
+// внутри него (см. FocusAlreadyInView).
+bool App::ViewAlreadyInside(const RECT& rect) const {
+    if (!has_center_ || !monitors_selected_ || !capture_) {
+        return false;
+    }
+    const auto& desc = capture_->FrameDesc();
+    if (desc.Width == 0 || desc.Height == 0) {
+        return false;
+    }
+    const float frame_width = static_cast<float>(desc.Width);
+    const float frame_height = static_cast<float>(desc.Height);
+    const float view_width = std::min(frame_width / zoom_, frame_width);
+    const float view_height = std::min(frame_height / zoom_, frame_height);
+    const FloatPoint top_left = SourceFromScreen(POINT{ rect.left, rect.top });
+    const FloatPoint bottom_right = SourceFromScreen(POINT{ rect.right, rect.bottom });
+    return FocusAlreadyInView(current_center_x_, current_center_y_, view_width, view_height,
+        top_left.x, top_left.y, bottom_right.x, bottom_right.y);
 }
 
 void App::OnMouseLeftClick(const POINT& pt) {

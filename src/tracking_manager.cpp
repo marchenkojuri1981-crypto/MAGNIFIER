@@ -41,6 +41,10 @@ constexpr DWORD kUiaConnectionTimeoutMs = 1000;
 constexpr DWORD kUiaTransactionTimeoutMs = 1500;
 constexpr ULONGLONG kAutomationRetryMs = 30000;
 
+// Сколько после действия мышью смена фокуса считается его следствием. Запас нужен на меню:
+// вложенное меню Windows открывает через 0,4 с после того, как указатель остановился на строке.
+constexpr ULONGLONG kMouseDrivenMs = 1000;
+
 constexpr ULONGLONG kWorkerStuckMs = 4000;
 constexpr ULONGLONG kWorkerRestartMinIntervalMs = 15000;
 constexpr DWORD kWorkerStopWaitMs = 300;
@@ -707,6 +711,10 @@ bool TrackingManager::EmitSystemCaret(DWORD thread_id, bool foreground_only) {
     return true;
 }
 
+bool TrackingManager::MouseDriven() const {
+    return input_origin_.MouseDriven(GetTickCount64(), kMouseDrivenMs);
+}
+
 bool TrackingManager::RequestCaretRefresh() {
     if (EmitSystemCaret(0, false)) {
         return true;
@@ -737,13 +745,19 @@ void CALLBACK TrackingManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwn
             self->OnCaretMoved(hwnd, idChild, eventThread);
         }
     } else if (event == EVENT_OBJECT_FOCUS) {
+        // Фокус меняется и тогда, когда указатель мыши просто идёт по строкам меню или
+        // выпадающего списка: каждая строка под ним «получает фокус».
+        const bool by_mouse = self->MouseDriven();
         if (self->focus_callback_ && hwnd) {
             RECT rect{};
             if (GetWindowRect(hwnd, &rect)) {
-                self->focus_callback_(rect);
+                self->focus_callback_(rect, by_mouse);
             }
         }
-        if (self->FollowsCaret() && (!hwnd || BelongsToForeground(hwnd))) {
+        // В режиме Auto после действия мышью каретку не ищем: вид всё равно остаётся с мышью,
+        // а поиск — это запросы к чужой программе на каждую строку меню под указателем.
+        const bool skip_probe = by_mouse && self->mode_ == TrackingMode::Auto;
+        if (!skip_probe && self->FollowsCaret() && (!hwnd || BelongsToForeground(hwnd))) {
             self->RequestProbe(kProbeFocus, nullptr, 0, kFocusProbeDelayMs);
         }
     } else if (event == EVENT_OBJECT_TEXTSELECTIONCHANGED) {
@@ -757,6 +771,8 @@ LRESULT CALLBACK TrackingManager::MouseProc(int code, WPARAM wparam, LPARAM lpar
     TrackingManager* self = instance_;
     if (code >= 0 && self) {
         self->last_mouse_hook_tick_ = GetTickCount();
+        // Любое событие мыши: движение, кнопки, колесо.
+        self->input_origin_.NoteMouse(GetTickCount64());
 
         auto* mouse = reinterpret_cast<MSLLHOOKSTRUCT*>(lparam);
         if (!mouse) {

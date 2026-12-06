@@ -6,6 +6,8 @@
 #include <thread>
 #include <windows.h>
 
+#include "view_follow.h"
+
 enum class TrackingMode {
     Auto,
     Caret,
@@ -34,7 +36,8 @@ class TrackingManager {
 public:
     using CaretCallback = std::function<void(const POINT&)>;
     using MouseCallback = std::function<void(const POINT&)>;
-    using FocusCallback = std::function<void(const RECT&)>;
+    // Второй параметр: фокус сменился из-за действий мышью (см. MouseDriven).
+    using FocusCallback = std::function<void(const RECT&, bool)>;
     using WheelCallback = std::function<bool(int)>;
     using ClickCallback = std::function<void(const POINT&)>;
 
@@ -69,6 +72,14 @@ public:
 
     // Передаёт в CaretCallback то, что нашёл рабочий поток. Вызывать из потока окна.
     void DispatchAsyncResults();
+
+    // Приложение сообщает о вводе, которого перехватчик мыши не видит: о движении указателя,
+    // замеченном по его положению, и о нажатиях клавиш.
+    void NoteMouseActivity() { input_origin_.NoteMouse(GetTickCount64()); }
+    void NoteKeyPress() { input_origin_.NoteKey(GetTickCount64()); }
+    // true — пользователь прямо сейчас работает мышью: последним его действием было движение
+    // мыши, щелчок или прокрутка, и клавиш он после этого не нажимал.
+    bool MouseDriven() const;
 
     // Windows молча снимает перехват мыши, если поток однажды слишком долго не отвечал.
     // По этим двум функциям приложение замечает это и ставит перехват заново.
@@ -116,6 +127,7 @@ private:
 
     TrackingMode mode_{TrackingMode::Auto};
     ULONGLONG follow_caret_until_{0};
+    InputOrigin input_origin_;
 
     HWND notify_window_{};
     std::shared_ptr<WorkerShared> worker_shared_;

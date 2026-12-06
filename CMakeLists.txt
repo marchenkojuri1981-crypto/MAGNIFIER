@@ -21,6 +21,7 @@ add_executable(ElectronicMagnifier WIN32
     src/pointer_layers.cpp
     src/system_pointer.cpp
     src/tracking_manager.cpp
+    src/view_follow.cpp
     src/input_manager.cpp
     src/hotkey_manager.cpp
     src/tray_icon.cpp
@@ -85,14 +86,21 @@ else()
     target_link_options(StopMagnifier PRIVATE -static)
 endif()
 
-# Проверочные программы. PointerLayersTest от Windows не зависит (разбор форм указателя),
-# PointerWindowsTest проверяет чтение указателя через GDI и отрисовку через Direct3D.
+# Проверочные программы. PointerLayersTest (разбор форм указателя) и ViewFollowTest (расчёты
+# слежения вида за мышью и фокусом) от Windows не зависят, PointerWindowsTest проверяет чтение
+# указателя через GDI и отрисовку через Direct3D, InputReachTest — что программа без прав
+# администратора видит, пока активно окно администратора.
 option(EM_BUILD_TESTS "Build the self-check programs" ON)
 
 if (EM_BUILD_TESTS)
     add_executable(PointerLayersTest
         tests/pointer_layers_test.cpp
         src/pointer_layers.cpp
+    )
+
+    add_executable(ViewFollowTest
+        tests/view_follow_test.cpp
+        src/view_follow.cpp
     )
 
     add_executable(PointerWindowsTest
@@ -118,7 +126,18 @@ if (EM_BUILD_TESTS)
         dwmapi
     )
 
-    foreach(test_target PointerLayersTest PointerWindowsTest)
+    add_executable(InputReachTest
+        tests/input_reach_test.cpp
+    )
+
+    target_link_libraries(InputReachTest PRIVATE
+        user32
+        gdi32
+        advapi32
+        shell32
+    )
+
+    foreach(test_target PointerLayersTest ViewFollowTest PointerWindowsTest InputReachTest)
         target_include_directories(${test_target} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src
             ${CMAKE_CURRENT_SOURCE_DIR}/resources

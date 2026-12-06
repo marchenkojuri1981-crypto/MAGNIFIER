@@ -64,6 +64,8 @@ private:
     void CheckEndKeyReleased(ULONGLONG now);
     void RetryTrayIcon(ULONGLONG now);
     void UpdateViewState();
+    void NoteMouseMoved(const POINT& pt);
+    void PollMousePosition();
     void ApplyCursorBlocking();
     void ReleaseCursorBlocking();
     void HandleTrayMessage(WPARAM wparam, LPARAM lparam);
@@ -92,6 +94,8 @@ private:
     void QueueStatusMessage(const std::wstring& text, ULONGLONG duration_ms);
     void ShowVersionThenTimeOnStartup();
     std::optional<FloatPoint> ScreenToSource(const POINT& pt) const;
+    FloatPoint SourceFromScreen(const POINT& pt) const;
+    bool ViewAlreadyInside(const RECT& rect) const;
     void OnMouseLeftClick(const POINT& pt);
     // Возвращает true, если нажатие нужно скрыть от остальных программ.
     bool OnKeyEvent(WPARAM msg, DWORD vk);
@@ -187,6 +191,10 @@ private:
     POINT mouse_position_{};
     POINT caret_position_{};
     RECT focus_rect_{};
+    // Фокус сменился из-за действий мышью — либо получившее его окно не помещается на экране
+    // лупы, а вид уже внутри него. В режиме Auto вид за таким фокусом не идёт.
+    bool focus_by_mouse_{false};
+    bool focus_in_view_{false};
 
     float zoom_{2.0f};
     float pointer_scale_{1.0f};
