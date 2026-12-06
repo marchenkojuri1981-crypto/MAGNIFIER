@@ -469,6 +469,7 @@ bool App::InitializeComponents() {
         caret_position_ = pt;
         const ULONGLONG now = GetTickCount64();
         last_caret_tick_ = now;
+        caret_since_focus_ = true;
         MarkUserActivity();
         if (forced_center_deadline_ != 0) {
             if (now <= forced_center_deadline_) {
@@ -486,6 +487,8 @@ bool App::InitializeComponents() {
         focus_by_mouse_ = change.by_mouse;
         // К только что появившемуся окну вид идёт всегда; внутри прежнего — только если нужно.
         focus_in_view_ = change.same_window && ViewAlreadyInside(change.rect);
+        caret_since_focus_ = false;
+        mouse_since_focus_ = false;
         last_focus_tick_ = GetTickCount64();
         MarkUserActivity();
     });
@@ -1215,10 +1218,10 @@ void App::UpdateViewState() {
             // После смены фокуса пользователь двинул мышь или в окне нашлась каретка: вид отдан
             // им. Раньше, стоило мыши или каретке на мгновение затихнуть, вид уезжал от них
             // к середине окна.
-            if (last_mouse_tick_ > last_focus_tick_) {
+            if (mouse_since_focus_) {
                 return false;
             }
-            if (last_caret_tick_ >= last_focus_tick_ && screen_to_source(caret_position_)) {
+            if (caret_since_focus_ && screen_to_source(caret_position_)) {
                 return false;
             }
         }
@@ -1357,6 +1360,7 @@ void App::NoteMouseMoved(const POINT& pt) {
     const bool moved = pt.x != mouse_position_.x || pt.y != mouse_position_.y;
     mouse_position_ = pt;
     last_mouse_tick_ = GetTickCount64();
+    mouse_since_focus_ = true;
     if (moved) {
         click_lock_active_ = false;
     }

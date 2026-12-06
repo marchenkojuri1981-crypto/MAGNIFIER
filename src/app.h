@@ -195,6 +195,9 @@ private:
     // на экране лупы и в котором вид уже находится. В режиме Auto вид за таким фокусом не идёт.
     bool focus_by_mouse_{false};
     bool focus_in_view_{false};
+    // После последней смены фокуса сообщили о каретке; двигалась мышь. Тогда вид отдан им.
+    bool caret_since_focus_{false};
+    bool mouse_since_focus_{false};
 
     float zoom_{2.0f};
     float pointer_scale_{1.0f};
