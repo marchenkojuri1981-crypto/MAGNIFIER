@@ -64,3 +64,14 @@ bool FocusAlreadyInView(float center_x, float center_y, float view_width, float 
     const bool fits = (right - left) <= view_width && (bottom - top) <= view_height;
     return inside && !fits;
 }
+
+bool PointerOnFocusInView(float pointer_x, float pointer_y, float center_x, float center_y,
+    float view_width, float view_height, float left, float top, float right, float bottom) {
+    if (!(view_width > 0.0f) || !(view_height > 0.0f)) {
+        return false; // сюда же попадает «не число»
+    }
+    const bool on_element = pointer_x >= left && pointer_x < right && pointer_y >= top && pointer_y < bottom;
+    const bool visible = std::abs(pointer_x - center_x) <= view_width / 2.0f &&
+        std::abs(pointer_y - center_y) <= view_height / 2.0f;
+    return on_element && visible;
+}

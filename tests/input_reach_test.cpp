@@ -19,6 +19,8 @@
 // Остальное программа просто сообщает; в GitHub Actions — заметками на странице запуска.
 // Сообщения — на английском: консоль сборочной машины кириллицу не показывает.
 
+#include "input_reach.h"
+
 #include <windows.h>
 #include <sddl.h>
 #include <shellapi.h>
@@ -184,6 +186,11 @@ struct PhaseCounters {
     long place_ok{0};          // SetCursorPos переставила указатель
     long place_failed{0};      // SetCursorPos не сработала
     long place_error{0};
+    // ForegroundAboveUs — так лупа узнаёт, что активно окно администратора. Число опросов:
+    long admin_seen{0};        // активно окно администратора, ответ «да» (верно)
+    long admin_missed{0};      // активно окно администратора, ответ «нет»
+    long ordinary_ok{0};       // активно окно обычной программы, ответ «нет» (верно)
+    long ordinary_alarm{0};    // активно окно обычной программы, ответ «да»
 };
 
 PhaseCounters g_counters[kPhaseCount];
@@ -279,6 +286,22 @@ void ObserverPoll() {
         ++counters.input_times;
     }
 
+    // Так лупа узнаёт, что активно окно администратора и на перехватчики полагаться нельзя.
+    // Сверяем ответ с тем, какое окно активно на самом деле; прочие окна (консоль сборочной
+    // машины и т. п.) в счёт не идут.
+    if (const HWND foreground = GetForegroundWindow()) {
+        const bool above = ForegroundAboveUs();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(foreground, &pid);
+        wchar_t class_name[64]{};
+        GetClassNameW(foreground, class_name, 64);
+        if (pid == g_admin_pid) {
+            ++(above ? counters.admin_seen : counters.admin_missed);
+        } else if (foreground == g_observer_window || std::wcscmp(class_name, kBystanderClass) == 0) {
+            ++(above ? counters.ordinary_alarm : counters.ordinary_ok);
+        }
+    }
+
     // Так лупа ищет системную каретку: у потока активного окна.
     GUITHREADINFO gui{};
     gui.cbSize = sizeof(gui);
@@ -308,7 +331,9 @@ void ObserverWriteResults(bool hooks_installed, bool hotkey_registered) {
             << " confine_ok=" << c.confine_ok << " confine_failed=" << c.confine_failed
             << " confine_error=" << c.confine_error << " inside=" << c.inside << " outside=" << c.outside
             << " place_ok=" << c.place_ok << " place_failed=" << c.place_failed
-            << " place_error=" << c.place_error << "\n";
+            << " place_error=" << c.place_error << " admin_seen=" << c.admin_seen
+            << " admin_missed=" << c.admin_missed << " ordinary_ok=" << c.ordinary_ok
+            << " ordinary_alarm=" << c.ordinary_alarm << "\n";
     }
     const std::string text = out.str();
     HANDLE file = CreateFileW(g_result_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -931,6 +956,35 @@ int RunAdmin() {
     }
     Note("confirmed: over the admin window the mouse hook is silent, but position polling still sees the pointer move (" +
         std::to_string(r["p2.polled_moves"]) + " moves seen)");
+
+    // По этому признаку лупа понимает, что щелчков сейчас не видит. Ошибка в любую сторону — это
+    // неверное поведение: вид либо дёргался бы после щелчков в окне администратора, либо
+    // перестал бы идти за фокусом в обычных окнах.
+    long seen = 0;
+    long missed = 0;
+    long quiet = 0;
+    long alarms = 0;
+    for (int phase = 0; phase < kPhaseCount; ++phase) {
+        const std::string name = "p" + std::to_string(phase);
+        seen += r[name + ".admin_seen"];
+        missed += r[name + ".admin_missed"];
+        quiet += r[name + ".ordinary_ok"];
+        alarms += r[name + ".ordinary_alarm"];
+    }
+    const std::string counts = "with the admin window active it answered yes " + std::to_string(seen) + " of " +
+        std::to_string(seen + missed) + " times; with an ordinary window active it answered yes " +
+        std::to_string(alarms) + " of " + std::to_string(quiet + alarms) + " times";
+    if (seen + missed < 20 || quiet + alarms < 20) {
+        Warn("recognising an active admin window: too few checks to judge (" + counts + ")");
+        return 0;
+    }
+    // Один-два расхождения возможны в самый момент смены активного окна; ошибка в правиле
+    // давала бы неверный ответ всегда.
+    if (missed * 20 > seen + missed || alarms * 20 > quiet + alarms) {
+        Error("recognising an active admin window failed: " + counts);
+        return 1;
+    }
+    Note("confirmed: an active admin window is recognised: " + counts);
     return 0;
 }
 

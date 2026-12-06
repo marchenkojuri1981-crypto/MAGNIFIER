@@ -4,6 +4,7 @@
 #include "config.h"
 #include "hotkey_manager.h"
 #include "input_manager.h"
+#include "input_reach.h"
 #include "logger.h"
 #include "magnifier_window.h"
 #include "monitor_manager.h"
@@ -487,6 +488,10 @@ bool App::InitializeComponents() {
         focus_by_mouse_ = change.by_mouse;
         // К только что появившемуся окну вид идёт всегда; внутри прежнего — только если нужно.
         focus_in_view_ = change.same_window && ViewAlreadyInside(change.rect);
+        // Щелчков в окне программы, запущенной от имени администратора, лупа не видит и отнести
+        // смену фокуса к мыши не может. Там щелчок узнаётся иначе: фокус получил элемент, на
+        // котором стоит указатель, и указатель этот у пользователя перед глазами.
+        focus_under_pointer_ = !change.by_mouse && PointerOnFocus(change.rect) && ForegroundAboveUs();
         caret_since_focus_ = false;
         mouse_since_focus_ = false;
         last_focus_tick_ = GetTickCount64();
@@ -1212,7 +1217,7 @@ void App::UpdateViewState() {
             // как вид уезжал к середине меню, а при следующем движении мыши возвращался —
             // картинка дёргалась. Незачем вести вид и к середине большого окна, если фокус
             // сменился внутри него, а вид и так уже в этом окне.
-            if (focus_by_mouse_ || focus_in_view_) {
+            if (focus_by_mouse_ || focus_in_view_ || focus_under_pointer_) {
                 return false;
             }
             // После смены фокуса пользователь двинул мышь или в окне нашлась каретка: вид отдан
@@ -2039,12 +2044,17 @@ void App::CheckHooksHealth(ULONGLONG now) {
     if (lag <= kHookLagMs || Elapsed(now, last_hook_reinstall_tick_) < kHookReinstallMinMs) {
         return;
     }
+    // Пока активно окно программы, запущенной от имени администратора, перехватчики молчат
+    // по правилам Windows, а не потому, что сняты: ставить их заново незачем.
+    if (ForegroundAboveUs()) {
+        return;
+    }
 
     last_hook_reinstall_tick_ = now;
     input_->Reinstall();
     tracking_->ReinstallMouseHook();
     Logger::Info(L"Перехват клавиатуры и мыши не получал событий при активном вводе и установлен заново "
-        L"(так бывает и в норме: пока активно окно, запущенное от имени администратора)");
+        L"(так бывает и в норме: после работы в окне, запущенном от имени администратора)");
 }
 
 // Отпускание клавиши End могло до программы не дойти: Windows сняла перехват клавиатуры,
@@ -2246,9 +2256,9 @@ FloatPoint App::SourceFromScreen(const POINT& pt) const {
     return converted;
 }
 
-// true — вести вид к этому окну незачем: оно не помещается на экране лупы целиком, а вид уже
-// внутри него (см. FocusAlreadyInView).
-bool App::ViewAlreadyInside(const RECT& rect) const {
+// Размер части рабочего экрана, показываемой сейчас на экране лупы (в точках кадра).
+// false — показывать пока нечего.
+bool App::CurrentViewSize(float& width, float& height) const {
     if (!has_center_ || !monitors_selected_ || !capture_) {
         return false;
     }
@@ -2258,12 +2268,41 @@ bool App::ViewAlreadyInside(const RECT& rect) const {
     }
     const float frame_width = static_cast<float>(desc.Width);
     const float frame_height = static_cast<float>(desc.Height);
-    const float view_width = std::min(frame_width / zoom_, frame_width);
-    const float view_height = std::min(frame_height / zoom_, frame_height);
+    width = std::min(frame_width / zoom_, frame_width);
+    height = std::min(frame_height / zoom_, frame_height);
+    return true;
+}
+
+// true — вести вид к этому окну незачем: оно не помещается на экране лупы целиком, а вид уже
+// внутри него (см. FocusAlreadyInView).
+bool App::ViewAlreadyInside(const RECT& rect) const {
+    float view_width = 0.0f;
+    float view_height = 0.0f;
+    if (!CurrentViewSize(view_width, view_height)) {
+        return false;
+    }
     const FloatPoint top_left = SourceFromScreen(POINT{ rect.left, rect.top });
     const FloatPoint bottom_right = SourceFromScreen(POINT{ rect.right, rect.bottom });
     return FocusAlreadyInView(current_center_x_, current_center_y_, view_width, view_height,
         top_left.x, top_left.y, bottom_right.x, bottom_right.y);
+}
+
+// true — указатель мыши стоит на этом элементе и сам виден на экране лупы
+// (см. PointerOnFocusInView).
+bool App::PointerOnFocus(const RECT& rect) const {
+    float view_width = 0.0f;
+    float view_height = 0.0f;
+    if (!CurrentViewSize(view_width, view_height)) {
+        return false;
+    }
+    const auto pointer = ScreenToSource(mouse_position_);
+    if (!pointer) {
+        return false; // указатель на другом экране
+    }
+    const FloatPoint top_left = SourceFromScreen(POINT{ rect.left, rect.top });
+    const FloatPoint bottom_right = SourceFromScreen(POINT{ rect.right, rect.bottom });
+    return PointerOnFocusInView(pointer->x, pointer->y, current_center_x_, current_center_y_,
+        view_width, view_height, top_left.x, top_left.y, bottom_right.x, bottom_right.y);
 }
 
 void App::OnMouseLeftClick(const POINT& pt) {

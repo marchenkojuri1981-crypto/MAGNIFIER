@@ -95,7 +95,9 @@ private:
     void ShowVersionThenTimeOnStartup();
     std::optional<FloatPoint> ScreenToSource(const POINT& pt) const;
     FloatPoint SourceFromScreen(const POINT& pt) const;
+    bool CurrentViewSize(float& width, float& height) const;
     bool ViewAlreadyInside(const RECT& rect) const;
+    bool PointerOnFocus(const RECT& rect) const;
     void OnMouseLeftClick(const POINT& pt);
     // Возвращает true, если нажатие нужно скрыть от остальных программ.
     bool OnKeyEvent(WPARAM msg, DWORD vk);
@@ -195,6 +197,9 @@ private:
     // на экране лупы и в котором вид уже находится. В режиме Auto вид за таким фокусом не идёт.
     bool focus_by_mouse_{false};
     bool focus_in_view_{false};
+    // Фокус получил элемент под указателем мыши, пока активно окно программы, запущенной от
+    // имени администратора: щелчков там лупа не видит, и это, скорее всего, был щелчок.
+    bool focus_under_pointer_{false};
     // После последней смены фокуса сообщили о каретке; двигалась мышь. Тогда вид отдан им.
     bool caret_since_focus_{false};
     bool mouse_since_focus_{false};

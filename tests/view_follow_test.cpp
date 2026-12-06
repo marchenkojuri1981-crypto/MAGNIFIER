@@ -316,6 +316,42 @@ void TestFocusAlreadyInView() {
     CHECK(!FocusAlreadyInView(300.0f, 300.0f, view_w, view_h, 1928.0f, 1048.0f, -8.0f, -8.0f)); // вывернутое окно
 }
 
+void TestPointerOnFocusInView() {
+    // Экран 1920×1080, увеличение 2: показано 960×540 точек вокруг центра (600, 400).
+    const float view_w = 960.0f;
+    const float view_h = 540.0f;
+    const float cx = 600.0f;
+    const float cy = 400.0f;
+
+    // Щёлкнули по списку 400×300: указатель на нём и виден — вид остаётся с указателем.
+    CHECK(PointerOnFocusInView(650.0f, 420.0f, cx, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    // Фокус ушёл на другой элемент (Tab): указатель не на нём — вид ведём.
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, cx, cy, view_w, view_h, 1000.0f, 300.0f, 1300.0f, 600.0f));
+    // Указатель на элементе, но сам за пределами показываемой части: пользователь смотрит
+    // не на него (работает с клавиатуры) — вид ведём.
+    CHECK(!PointerOnFocusInView(1500.0f, 420.0f, cx, cy, view_w, view_h, 1400.0f, 300.0f, 1800.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 900.0f, cx, cy, view_w, view_h, 500.0f, 700.0f, 900.0f, 1000.0f));
+
+    // Границы элемента: левая и верхняя входят, правая и нижняя — нет.
+    CHECK(PointerOnFocusInView(500.0f, 300.0f, cx, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(900.0f, 420.0f, cx, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 600.0f, cx, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    // Край показываемой части ещё считается видимым.
+    CHECK(PointerOnFocusInView(cx + 480.0f, cy, cx, cy, view_w, view_h, 0.0f, 0.0f, 1920.0f, 1080.0f));
+    CHECK(!PointerOnFocusInView(cx + 481.0f, cy, cx, cy, view_w, view_h, 0.0f, 0.0f, 1920.0f, 1080.0f));
+    CHECK(PointerOnFocusInView(cx, cy - 270.0f, cx, cy, view_w, view_h, 0.0f, 0.0f, 1920.0f, 1080.0f));
+    CHECK(!PointerOnFocusInView(cx, cy - 271.0f, cx, cy, view_w, view_h, 0.0f, 0.0f, 1920.0f, 1080.0f));
+
+    // Негодные значения: ответ «вести», как было всегда.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!PointerOnFocusInView(nan, 420.0f, cx, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, nan, cy, view_w, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, cx, cy, nan, view_h, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, cx, cy, view_w, 0.0f, 500.0f, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, cx, cy, view_w, view_h, nan, 300.0f, 900.0f, 600.0f));
+    CHECK(!PointerOnFocusInView(650.0f, 420.0f, cx, cy, view_w, view_h, 900.0f, 600.0f, 500.0f, 300.0f)); // вывернутый
+}
+
 void TestInputOrigin() {
     const unsigned long long window = 1000;
 
@@ -369,6 +405,7 @@ int main() {
     TestReversal();
     TestRegion();
     TestFocusAlreadyInView();
+    TestPointerOnFocusInView();
     TestInputOrigin();
 
     if (g_failures != 0) {

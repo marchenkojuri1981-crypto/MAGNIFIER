@@ -44,6 +44,17 @@ ViewRegion RegionAround(float center_x, float center_y, float zoom, long frame_w
 bool FocusAlreadyInView(float center_x, float center_y, float view_width, float view_height,
     float left, float top, float right, float bottom);
 
+// Стоит ли указатель мыши на элементе, получившем фокус, и виден ли он сам на экране лупы.
+// Так выглядит щелчок по элементу там, где самих щелчков лупа не видит (окна программ,
+// запущенных от имени администратора): вести вид к середине элемента незачем, пользователь
+// смотрит туда, где указатель. Возвращает true, если вид вести НЕ нужно.
+//
+//   pointer_*         — указатель мыши;
+//   center_*, view_*  — центр вида и размер показываемой части экрана;
+//   left … bottom     — границы элемента, в тех же единицах.
+bool PointerOnFocusInView(float pointer_x, float pointer_y, float center_x, float center_y,
+    float view_width, float view_height, float left, float top, float right, float bottom);
+
 // Кто сейчас управляет компьютером: мышь или клавиатура.
 //
 // По этому лупа отличает смену фокуса, вызванную мышью (указатель прошёл по строкам меню или

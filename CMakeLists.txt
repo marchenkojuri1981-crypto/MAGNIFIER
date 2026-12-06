@@ -23,6 +23,7 @@ add_executable(ElectronicMagnifier WIN32
     src/tracking_manager.cpp
     src/view_follow.cpp
     src/input_manager.cpp
+    src/input_reach.cpp
     src/hotkey_manager.cpp
     src/tray_icon.cpp
     src/config.cpp
@@ -66,6 +67,7 @@ target_link_libraries(ElectronicMagnifier PRIVATE
     comctl32
     dwmapi
     wtsapi32
+    advapi32
 )
 
 if (MSVC)
@@ -129,6 +131,7 @@ if (EM_BUILD_TESTS)
 
     add_executable(InputReachTest
         tests/input_reach_test.cpp
+        src/input_reach.cpp
     )
 
     target_link_libraries(InputReachTest PRIVATE
